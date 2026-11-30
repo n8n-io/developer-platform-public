@@ -20,7 +20,7 @@ To give options, add `-` and the options after `node --input-type=module`:
 curl -fsSL https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-setup.mjs | node --input-type=module - --dry-run
 ```
 
-Node.js 18 and 20 need `--input-type=module` to run the script from a pipe. When the script comes from a pipe, it reads your answers from the terminal.
+Keep `--input-type=module`. Some Node.js versions need it to run the script from a pipe. When the script comes from a pipe, it reads your answers from the terminal. If no terminal is available, the script stops. Only `--dry-run` runs without a terminal.
 
 You can also download the script and run it:
 

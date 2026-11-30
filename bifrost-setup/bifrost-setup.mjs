@@ -73,14 +73,16 @@ function die(msg) {
   process.exit(1);
 }
 
-// With curl | node, stdin holds the script, so answers come from the terminal device.
 const PIPED = /\[eval\d*\]$/.test(import.meta.url);
 let promptFd = 0;
-if (PIPED) {
+
+// With curl | node, stdin holds the script, so answers must come from the terminal device.
+function openPromptInput() {
+  if (!PIPED) return;
   try {
     promptFd = fs.openSync("/dev/tty", "r");
   } catch {
-    warn("No terminal is available for answers, so every question is answered with no.");
+    if (!args.dryRun) die("No terminal is available for your answers. Run the command in a terminal, or add --dry-run.");
   }
 }
 
@@ -98,7 +100,7 @@ function readLine() {
         continue;
       }
       if (e.code === "EOF") break;
-      throw e;
+      die(`Cannot read your answer (${e.code}). Run the script again in a terminal.`);
     }
     if (n === 0 || byte[0] === 0x0a) break;
     bytes.push(byte[0]);
@@ -723,6 +725,7 @@ async function main() {
   if (parsed.auth && !["oauth", "key"].includes(parsed.auth)) die(`--auth must be oauth or key.\n\n${USAGE}`);
   args.auth = parsed.auth ?? null;
   args.dryRun = Boolean(parsed["dry-run"]);
+  openPromptInput();
 
   if (!args.auth) {
     say("How do you want to sign in to Bifrost?");
