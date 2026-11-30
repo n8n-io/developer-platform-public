@@ -99,9 +99,11 @@ function readLine() {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
         continue;
       }
-      if (e.code === "EOF") break;
-      die(`Cannot read your answer (${e.code}). Run the script again in a terminal.`);
+      if (e.code === "EOF") n = 0;
+      else die(`Cannot read your answer (${e.code}). Run the script again in a terminal.`);
     }
+    // End of input before any character is not an answer, so a closed stdin never confirms a change.
+    if (n === 0 && !bytes.length) return null;
     if (n === 0 || byte[0] === 0x0a) break;
     bytes.push(byte[0]);
   }
@@ -113,12 +115,18 @@ function input(prompt) {
   return readLine();
 }
 
-function ask(prompt) {
+function ask(prompt, defaultYes = true) {
   if (args.dryRun) {
     say(`${DIM}(dry run: not applied)${RESET}`);
     return false;
   }
-  return ["y", "yes"].includes(input(`${prompt} [y/N] `).trim().toLowerCase());
+  const answer = input(`${prompt} ${defaultYes ? "[Y/n]" : "[y/N]"} `);
+  if (answer === null) {
+    say();
+    return false;
+  }
+  const a = answer.trim().toLowerCase();
+  return a === "" ? defaultYes : ["y", "yes"].includes(a);
 }
 
 function run(argv, { capture = false, check = false, env } = {}) {
@@ -366,7 +374,8 @@ function setupAuth() {
     const prompt = exists
       ? `Keychain item '${KEYCHAIN_SERVICE}' exists. Replace it with a new key?`
       : `Store your Bifrost virtual key in Keychain as '${KEYCHAIN_SERVICE}'?`;
-    if (ask(prompt)) {
+    // Enter keeps a stored key; only a new store defaults to yes.
+    if (ask(prompt, !exists)) {
       say("Paste the key at the prompt. It does not show on screen or in shell history.");
       // A trailing -w makes security prompt for the secret.
       run(["/usr/bin/security", "add-generic-password", "-U", "-a", os.userInfo().username, "-s", KEYCHAIN_SERVICE, "-w"], {
@@ -731,13 +740,13 @@ async function main() {
     say("How do you want to sign in to Bifrost?");
     say("  1. SSO with the Bifrost CLI (recommended: no key to handle, requests show your name)");
     say("  2. A virtual key in the macOS Keychain (not recommended: only if you cannot sign in with a browser)");
-    let choice = input("Choose [1]: ").trim();
-    while (!["", "1", "2"].includes(choice)) choice = input("Type 1 or 2 [1]: ").trim();
+    let choice = (input("Choose [1]: ") ?? "").trim();
+    while (!["", "1", "2"].includes(choice)) choice = (input("Type 1 or 2 [1]: ") ?? "").trim();
     args.auth = choice === "2" ? "key" : "oauth";
   }
 
   say(`${BOLD}Bifrost setup${RESET}  gateway: ${BASE_URL}  auth: ${args.auth}${args.dryRun ? "  (dry run)" : ""}`);
-  say("Each change shows a diff and asks before it writes. Changed files get a .bak copy.");
+  say("Each change shows a diff and asks before it writes (Enter = yes). Changed files get a .bak copy.");
 
   setupAuth();
   await setupOpencode();
