@@ -1,0 +1,16 @@
+hello-world/hello-world.mjs
+  h_52a137d26d774c 1
+package.json
+  h_52a137d26d774c 6-7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2b5fd9117b6cf1a864b2ae832d94d9bad7d786e0",
+  "prompts": {},
+  "humans": {
+    "h_52a137d26d774c": {
+      "author": "Matsuuu <matias.huhta@n8n.io>"
+    }
+  }
+}
