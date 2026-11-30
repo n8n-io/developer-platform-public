@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "bin": {
-    "bifrost-setup": "./bifrost-setup/bifrost-setup.mjs"
+    "bifrost-setup": "./bifrost-setup/bifrost-setup.mjs",
+    "hello-world": "./hello-world/hello-world.mjs"
   }
 }
