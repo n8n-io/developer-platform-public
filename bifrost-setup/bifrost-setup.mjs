@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Configure local coding agents to use the n8n Bifrost gateway (macOS).
 // Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+//    or: curl -fsSL <raw URL> | node --input-type=module - [--auth oauth|key] [--dry-run]
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +9,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 
 const USAGE = `Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+   or: curl -fsSL <raw URL> | node --input-type=module - [--auth oauth|key] [--dry-run]
 
   --auth oauth   SSO login with the Bifrost CLI (recommended)
   --auth key     Virtual key in the macOS Keychain, for machines without browser sign-in
@@ -71,14 +73,25 @@ function die(msg) {
   process.exit(1);
 }
 
-// Reads one line from stdin without buffering ahead, so child processes still get their input.
+// With curl | node, stdin holds the script, so answers come from the terminal device.
+const PIPED = /\[eval\d*\]$/.test(import.meta.url);
+let promptFd = 0;
+if (PIPED) {
+  try {
+    promptFd = fs.openSync("/dev/tty", "r");
+  } catch {
+    warn("No terminal is available for answers, so every question is answered with no.");
+  }
+}
+
+// Reads one line from the prompt input without buffering ahead, so child processes still get their input.
 function readLine() {
   const byte = Buffer.alloc(1);
   const bytes = [];
   for (;;) {
     let n;
     try {
-      n = fs.readSync(0, byte, 0, 1, null);
+      n = fs.readSync(promptFd, byte, 0, 1, null);
     } catch (e) {
       if (e.code === "EAGAIN") {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
@@ -109,7 +122,8 @@ function ask(prompt) {
 function run(argv, { capture = false, check = false, env } = {}) {
   const r = spawnSync(argv[0], argv.slice(1), {
     encoding: "utf8",
-    stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+    // Claude Code crashes when its stdin is a /dev/tty descriptor; it needs no input here.
+    stdio: capture ? ["ignore", "pipe", "pipe"] : [argv[0] === "claude" ? "ignore" : promptFd, "inherit", "inherit"],
     env: env ?? process.env,
   });
   const res = { code: r.status ?? (r.error ? 127 : 1), stdout: r.stdout ?? "", stderr: r.stderr ?? "" };

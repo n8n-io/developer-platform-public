@@ -11,11 +11,23 @@ This script sets up Claude Code, Codex, and OpenCode on macOS to send their requ
 ## Run the script
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-setup.mjs | node --input-type=module
+```
+
+To give options, add `-` and the options after `node --input-type=module`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-setup.mjs | node --input-type=module - --dry-run
+```
+
+Node.js 18 and 20 need `--input-type=module` to run the script from a pipe. When the script comes from a pipe, it reads your answers from the terminal.
+
+You can also download the script and run it:
+
+```bash
 curl -fsSLo bifrost-setup.mjs https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-setup.mjs
 node bifrost-setup.mjs
 ```
-
-Do not pipe the script into `node`. The script reads your answers from standard input.
 
 | Option | Description |
 | --- | --- |
