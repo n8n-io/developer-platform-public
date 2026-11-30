@@ -58,7 +58,7 @@ The Bifrost MCP server gives the agents read-only tools for the internal n8n ins
 
 ## Safety
 
-- Before each change, the script shows a diff and asks for approval. Press Enter to approve, or type `n` to skip the change. If the script cannot read an answer, for example because standard input is closed, it skips the change.
+- Before each change, the script shows a diff and asks for approval. The default answer is no.
 - Before the script writes a file, it makes a `.bak-<timestamp>` copy.
 - The script keeps your other settings, custom model names, and model selections.
 - Before the script writes `~/.codex/config.toml`, Codex reads the new file. If Codex cannot read it, the script does not write it.
@@ -76,31 +76,3 @@ The Bifrost MCP server gives the agents read-only tools for the internal n8n ins
 - When Claude Code uses Bifrost, the claude.ai connectors of your organization do not load in Claude Code. To get them back, remove `apiKeyHelper` from `~/.claude/settings.json` and run `/login`.
 - OpenCode reads the SSO token one time, when it starts. If OpenCode shows an authentication error, open a new terminal and run `opencode service restart`.
 - The first call to an MCP tool can return a sign-in link for the n8n instance. Open the link, sign in, and try again.
-
-## Uninstall
-
-`bifrost-uninstall.mjs` removes the Bifrost setup from your Mac. It removes the changes of `bifrost-setup.mjs`, of `bifrost configure`, and of the earlier manual setup guide.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-uninstall.mjs | node --input-type=module - --dry-run
-curl -fsSL https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-uninstall.mjs | node --input-type=module
-```
-
-Run the script in a terminal, not in a Claude Code or Conductor session that uses Bifrost. That session stops working while the script runs.
-
-| Option | Description |
-| --- | --- |
-| `--dry-run` | Show what the script removes. Do not change anything. |
-| `--yes` | Do not ask for confirmation. |
-| `--remove-old-backups` | Also delete the `.bak-<timestamp>` copies of the config files that mention Bifrost. |
-
-The script shows all changes and asks one time before it removes them. The default answer is no. It removes only entries that point to `bifrost.n8n.cloud`, to the Bifrost CLI in `~/.bifrost/bin`, to `BIFROST_TOKEN` or `BIFROST_VK`, or to the `bifrost-vk` Keychain item:
-
-- The Bifrost lines in the shell files, for example `~/.zprofile` and `~/.zshrc`.
-- The Bifrost settings in `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json`, and `~/.config/opencode/opencode.json`.
-- The Bifrost MCP servers of Claude Code, Codex, and OpenCode.
-- The Bifrost CLI: it signs out, deletes the `bifrost-cli` and `bifrost-vk` Keychain items, and deletes `~/.bifrost`.
-
-Before it changes a file, the script copies the file to `~/.bifrost-uninstall-backup-<timestamp>/`. You can run the script again. If there is nothing to remove, it changes nothing.
-
-After the script runs, open a new terminal, run `opencode service restart`, and quit and open Conductor again. To use Claude Code with your claude.ai account, run `claude` and then `/login`.
