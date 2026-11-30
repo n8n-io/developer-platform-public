@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Configure local coding agents to use the n8n Bifrost gateway (macOS).
 // Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+//    or: curl -fsSL <raw URL> | node --input-type=module - [--auth oauth|key] [--dry-run]
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +9,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 
 const USAGE = `Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+   or: curl -fsSL <raw URL> | node --input-type=module - [--auth oauth|key] [--dry-run]
 
   --auth oauth   SSO login with the Bifrost CLI (recommended)
   --auth key     Virtual key in the macOS Keychain, for machines without browser sign-in
@@ -71,21 +73,34 @@ function die(msg) {
   process.exit(1);
 }
 
-// Reads one line from stdin without buffering ahead, so child processes still get their input.
+const PIPED = /\[eval\d*\]$/.test(import.meta.url);
+let promptFd = 0;
+
+// With curl | node, stdin holds the script, so answers must come from the terminal device.
+function openPromptInput() {
+  if (!PIPED) return;
+  try {
+    promptFd = fs.openSync("/dev/tty", "r");
+  } catch {
+    if (!args.dryRun) die("No terminal is available for your answers. Run the command in a terminal, or add --dry-run.");
+  }
+}
+
+// Reads one line from the prompt input without buffering ahead, so child processes still get their input.
 function readLine() {
   const byte = Buffer.alloc(1);
   const bytes = [];
   for (;;) {
     let n;
     try {
-      n = fs.readSync(0, byte, 0, 1, null);
+      n = fs.readSync(promptFd, byte, 0, 1, null);
     } catch (e) {
       if (e.code === "EAGAIN") {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
         continue;
       }
       if (e.code === "EOF") break;
-      throw e;
+      die(`Cannot read your answer (${e.code}). Run the script again in a terminal.`);
     }
     if (n === 0 || byte[0] === 0x0a) break;
     bytes.push(byte[0]);
@@ -109,7 +124,8 @@ function ask(prompt) {
 function run(argv, { capture = false, check = false, env } = {}) {
   const r = spawnSync(argv[0], argv.slice(1), {
     encoding: "utf8",
-    stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+    // Claude Code crashes when its stdin is a /dev/tty descriptor; it needs no input here.
+    stdio: capture ? ["ignore", "pipe", "pipe"] : [argv[0] === "claude" ? "ignore" : promptFd, "inherit", "inherit"],
     env: env ?? process.env,
   });
   const res = { code: r.status ?? (r.error ? 127 : 1), stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
@@ -709,6 +725,7 @@ async function main() {
   if (parsed.auth && !["oauth", "key"].includes(parsed.auth)) die(`--auth must be oauth or key.\n\n${USAGE}`);
   args.auth = parsed.auth ?? null;
   args.dryRun = Boolean(parsed["dry-run"]);
+  openPromptInput();
 
   if (!args.auth) {
     say("How do you want to sign in to Bifrost?");
