@@ -1,0 +1,14 @@
+bifrost-setup/package.json
+  h_52a137d26d774c 1-8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aa7c0c4fe8f4988f2efbac595b7f453fecc7f251",
+  "prompts": {},
+  "humans": {
+    "h_52a137d26d774c": {
+      "author": "Matsuuu <matias.huhta@n8n.io>"
+    }
+  }
+}
