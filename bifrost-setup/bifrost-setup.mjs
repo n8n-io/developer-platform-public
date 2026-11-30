@@ -1,0 +1,734 @@
+#!/usr/bin/env node
+// Configure local coding agents to use the n8n Bifrost gateway (macOS).
+// Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseArgs } from "node:util";
+
+const USAGE = `Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
+
+  --auth oauth   SSO login with the Bifrost CLI (recommended)
+  --auth key     Virtual key in the macOS Keychain, for machines without browser sign-in
+  --dry-run      Show the proposed changes only`;
+
+const BASE_URL = "https://bifrost.n8n.cloud";
+const KEYCHAIN_SERVICE = "bifrost-vk";
+const ENV_VAR = "BIFROST_TOKEN";
+const LEGACY_ENV_VARS = ["BIFROST_VK"];
+const DEFAULT_CONTEXT = "n8n";
+const MARK_BEGIN = "# >>> bifrost-setup >>>";
+const MARK_END = "# <<< bifrost-setup <<<";
+// First Claude Code release with tool search on by default behind a gateway.
+const CLAUDE_TOOL_SEARCH_DEFAULT = [2, 1, 304];
+// Re-run credential helpers every 15 minutes, as Bifrost recommends.
+const HELPER_TTL_MS = 900000;
+const MCP_BLURB = "read-only tools for the internal n8n instance";
+const HOME = os.homedir();
+const BIFROST_CLI_PATH = path.join(HOME, ".bifrost/bin/bifrost");
+const BIFROST_CLI_INSTALL = ["npx", "-y", "@maximhq/bifrost-cli"];
+const BIFROST_CLI_LATEST_URL = "https://downloads.getmaxim.ai/bifrost-cli/latest/version.txt";
+const CLAUDE_DESKTOP_GUIDE =
+  "https://app.notion.com/p/n8n/bifrost-setup-a2e5b6e0c94f83adacc60110fc010174#3fb5b6e0c94f807e8e9bc51a9cced360";
+const MODELS_DEV_URL = "https://models.dev/api.json";
+const OPENCODE_UPSTREAMS = ["openai", "anthropic"];
+
+const OPENCODE_MODEL = "bifrost/openai/gpt-6.1-sol";
+const OPENCODE_SMALL_MODEL = "bifrost/openai/gpt-5.4-mini";
+// Used only when the live model list cannot be fetched.
+const OPENCODE_MODELS = {
+  "openai/gpt-6.1-sol": { name: "GPT-6.1 Sol", limit: { context: 1050000, output: 128000 } },
+  "openai/gpt-5.5": { name: "GPT-5.5", limit: { context: 400000, output: 128000 } },
+  "openai/gpt-5.4-mini": { name: "GPT-5.4 Mini", limit: { context: 400000, output: 128000 } },
+  "anthropic/claude-opus-5-5": { name: "Claude Opus 5.5", limit: { context: 1000000, output: 128000 } },
+};
+const CODEX_MODEL = "gpt-6.1-sol";
+
+const pad = (n) => String(n).padStart(2, "0");
+const now = new Date();
+const STAMP =
+  `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+  `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+const SECRET = /((?:sk|ck)-(?:bf|ant|or)-)[\w-]+/;
+const SECRET_ALL = new RegExp(SECRET.source, "g");
+
+const color = (code) => (fs.fstatSync(1).isCharacterDevice() ? code : "");
+const [BOLD, DIM, RED, GREEN, YELLOW, RESET] = ["\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[0m"].map(color);
+
+const summary = [];
+const args = { auth: null, dryRun: false, context: DEFAULT_CONTEXT };
+
+// fs.writeSync keeps our output in order with the output of child processes.
+const write = (text) => fs.writeSync(1, text);
+const say = (msg = "") => write(`${msg}\n`);
+const warn = (msg) => say(`${YELLOW}! ${msg}${RESET}`);
+const section = (title) => say(`\n${BOLD}== ${title}${RESET}`);
+const redact = (text) => text.replace(SECRET_ALL, "$1…");
+
+function die(msg) {
+  fs.writeSync(2, `${msg}\n`);
+  process.exit(1);
+}
+
+// Reads one line from stdin without buffering ahead, so child processes still get their input.
+function readLine() {
+  const byte = Buffer.alloc(1);
+  const bytes = [];
+  for (;;) {
+    let n;
+    try {
+      n = fs.readSync(0, byte, 0, 1, null);
+    } catch (e) {
+      if (e.code === "EAGAIN") {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        continue;
+      }
+      if (e.code === "EOF") break;
+      throw e;
+    }
+    if (n === 0 || byte[0] === 0x0a) break;
+    bytes.push(byte[0]);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function input(prompt) {
+  write(prompt);
+  return readLine();
+}
+
+function ask(prompt) {
+  if (args.dryRun) {
+    say(`${DIM}(dry run: not applied)${RESET}`);
+    return false;
+  }
+  return ["y", "yes"].includes(input(`${prompt} [y/N] `).trim().toLowerCase());
+}
+
+function run(argv, { capture = false, check = false, env } = {}) {
+  const r = spawnSync(argv[0], argv.slice(1), {
+    encoding: "utf8",
+    stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+    env: env ?? process.env,
+  });
+  const res = { code: r.status ?? (r.error ? 127 : 1), stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  if (check && res.code !== 0) die(`Command failed: ${shellJoin(argv)}\n${res.stderr.trim()}`);
+  return res;
+}
+
+function which(cmd) {
+  for (const dir of (process.env.PATH || "").split(":")) {
+    if (!dir) continue;
+    const p = path.join(dir, cmd);
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return null;
+}
+
+const shellQuote = (s) =>
+  s === "" ? "''" : /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`;
+const shellJoin = (argv) => argv.map(shellQuote).join(" ");
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function parseVersion(text) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text || "");
+  return m ? m.slice(1).map(Number) : null;
+}
+const versionText = (v) => `v${v.join(".")}`;
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+
+async function getJson(url, token) {
+  // Cloudflare in front of the gateway blocks some default user agents.
+  const headers = { "User-Agent": "bifrost-setup", Accept: "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));
+}
+
+const setDefault = (obj, key, value) => (Object.hasOwn(obj, key) ? obj[key] : (obj[key] = value));
+
+function findBifrost() {
+  return which("bifrost") || (fs.existsSync(BIFROST_CLI_PATH) ? BIFROST_CLI_PATH : null);
+}
+
+// Command that prints the current gateway credential to stdout.
+function credentialCommand() {
+  if (args.auth === "key") return ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"];
+  // Pin the context so a later 'bifrost context use' doesn't change the credential.
+  return [findBifrost() || BIFROST_CLI_PATH, "--context", args.context, "auth", "print-token"];
+}
+
+// Shell command that prints the MCP auth headers as JSON.
+function mcpHeadersCommand() {
+  // /mcp takes a virtual key only as x-bf-vk, and an SSO token only as a Bearer token.
+  const template = args.auth === "key" ? '{"x-bf-vk":"%s"}' : '{"Authorization":"Bearer %s"}';
+  return `printf ${shellQuote(template)} "$(${shellJoin(credentialCommand())})"`;
+}
+
+// ---------- file changes ----------
+
+const readText = (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "");
+
+function splitLines(text) {
+  const lines = [];
+  let i = 0;
+  while (i < text.length) {
+    const j = text.indexOf("\n", i);
+    if (j < 0) {
+      lines.push(text.slice(i));
+      break;
+    }
+    lines.push(text.slice(i, j + 1));
+    i = j + 1;
+  }
+  return lines;
+}
+
+function unifiedDiff(a, b, fromFile, toFile, context = 3) {
+  const n = a.length;
+  const m = b.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) ops.push([" ", a[i++], i - 1, j++]);
+    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) ops.push(["-", a[i], i++, j]);
+    else ops.push(["+", b[j], i, j++]);
+  }
+  const changed = ops.flatMap((op, k) => (op[0] === " " ? [] : [k]));
+  if (!changed.length) return [];
+  const range = (start, length) =>
+    length === 1 ? `${start + 1}` : `${length ? start + 1 : start},${length}`;
+  const out = [`--- ${fromFile}\n`, `+++ ${toFile}\n`];
+  for (let k = 0; k < changed.length; k++) {
+    const start = Math.max(0, changed[k] - context);
+    let end = Math.min(ops.length, changed[k] + context + 1);
+    while (k + 1 < changed.length && changed[k + 1] - context <= end)
+      end = Math.min(ops.length, changed[++k] + context + 1);
+    const hunk = ops.slice(start, end);
+    const aLen = hunk.filter((op) => op[0] !== "+").length;
+    const bLen = hunk.filter((op) => op[0] !== "-").length;
+    out.push(`@@ -${range(ops[start][2], aLen)} +${range(ops[start][3], bLen)} @@\n`);
+    for (const [tag, line] of hunk) out.push(tag + (line.endsWith("\n") ? line : `${line}\n`));
+  }
+  return out;
+}
+
+function proposeFile(name, p, newText) {
+  const oldText = readText(p);
+  if (oldText === newText) {
+    say(`${GREEN}✓ ${name}: already up to date${RESET}`);
+    summary.push(`${name}: unchanged`);
+    return;
+  }
+  say(`Proposed change to ${p}:`);
+  for (const line of unifiedDiff(splitLines(oldText), splitLines(newText), `${p} (current)`, `${p} (proposed)`)) {
+    const c = line.startsWith("+") ? GREEN : line.startsWith("-") ? RED : "";
+    write(`${c}${redact(line)}${RESET}`);
+  }
+  if (!ask(`Apply change to ${p}?`)) {
+    summary.push(`${name}: skipped`);
+    return;
+  }
+  const existed = fs.existsSync(p);
+  const mode = existed ? fs.statSync(p).mode & 0o777 : 0o600;
+  if (existed) {
+    const backup = `${p}.bak-${STAMP}`;
+    fs.copyFileSync(p, backup);
+    if (SECRET.test(oldText)) warn(`Backup ${backup} contains a plaintext key. Delete it after you verify the setup.`);
+  }
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = path.join(path.dirname(p), `.${path.basename(p)}.tmp-${STAMP}`);
+  fs.writeFileSync(tmp, newText);
+  fs.chmodSync(tmp, mode);
+  fs.renameSync(tmp, p);
+  summary.push(`${name}: updated`);
+}
+
+function loadJson(p) {
+  if (!fs.existsSync(p)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch (e) {
+    warn(`${p} is not plain JSON (${e.message}). Edit it by hand.`);
+    return null;
+  }
+}
+
+function proposeJson(name, p, data) {
+  // Skip formatting-only rewrites of files that already hold the wanted values.
+  if (fs.existsSync(p) && deepEqual(JSON.parse(fs.readFileSync(p, "utf8")), data)) {
+    say(`${GREEN}✓ ${name}: already up to date${RESET}`);
+    summary.push(`${name}: unchanged`);
+    return;
+  }
+  proposeFile(name, p, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+// ---------- auth ----------
+
+function bifrostJson(bifrost, ...argv) {
+  const res = run([bifrost, "--output", "json", ...argv], { capture: true });
+  try {
+    return res.code === 0 ? JSON.parse(res.stdout) : {};
+  } catch {
+    return {};
+  }
+}
+
+function latestBifrostCliVersion() {
+  const res = run(["curl", "-fsS", "-m", "10", BIFROST_CLI_LATEST_URL], { capture: true });
+  return res.code === 0 ? parseVersion(res.stdout) : null;
+}
+
+// Offers to install or update the Bifrost CLI. Returns its path, or null in a dry run without it.
+function setupBifrostCli() {
+  const bifrost = findBifrost();
+  const latest = latestBifrostCliVersion();
+  const latestText = latest ? versionText(latest) : "the latest version";
+  if (!latest) warn(`Cannot read the latest Bifrost CLI version from ${BIFROST_CLI_LATEST_URL}.`);
+
+  if (!bifrost) {
+    say(`The Bifrost CLI is not installed. SSO mode needs it. Command to run:\n  ${shellJoin(BIFROST_CLI_INSTALL)}`);
+    if (!which("npx")) die("The installer needs npx (Node.js). Install Node.js, or use --auth key.");
+    if (!ask(`Install the Bifrost CLI (${latestText})?`)) {
+      if (args.dryRun) return null;
+      die("SSO mode needs the Bifrost CLI. Install it, or run this script with --auth key.");
+    }
+    say(`${DIM}The installer asks whether to add the CLI to your PATH. Either answer works: this setup uses the full path.${RESET}`);
+    if (run(BIFROST_CLI_INSTALL).code !== 0 || !fs.existsSync(BIFROST_CLI_PATH))
+      die("The Bifrost CLI installer failed. Fix the error above and run this script again.");
+    summary.push(`Bifrost CLI: installed ${latestText}`);
+    return BIFROST_CLI_PATH;
+  }
+
+  const current = parseVersion(run([bifrost, "version"], { capture: true }).stdout);
+  const currentText = current ? versionText(current) : "unknown version";
+  if (latest && current && compareVersions(current, latest) >= 0) {
+    say(`${GREEN}✓ Bifrost CLI ${currentText} is the latest version${RESET}`);
+  } else if (latest) {
+    say(`Bifrost CLI ${currentText} is installed. The latest version is ${latestText}.`);
+    if (ask(`Update the Bifrost CLI to ${latestText}?`)) {
+      if (run([bifrost, "update"]).code !== 0) warn("The update failed. Continuing with the installed version.");
+      else summary.push(`Bifrost CLI: updated to ${latestText}`);
+    }
+  }
+  return bifrost;
+}
+
+function setupAuth() {
+  section(`Credential (${args.auth === "key" ? "virtual key in Keychain" : "Bifrost CLI SSO"})`);
+  if (args.auth === "key") {
+    warn("Virtual keys are long-lived and not tied to your sign-in. Use SSO unless you cannot sign in with a browser.");
+    const exists =
+      run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE], { capture: true }).code === 0;
+    if (exists) say(`${GREEN}✓ Keychain item found${RESET}`);
+    const prompt = exists
+      ? `Keychain item '${KEYCHAIN_SERVICE}' exists. Replace it with a new key?`
+      : `Store your Bifrost virtual key in Keychain as '${KEYCHAIN_SERVICE}'?`;
+    if (ask(prompt)) {
+      say("Paste the key at the prompt. It does not show on screen or in shell history.");
+      // A trailing -w makes security prompt for the secret.
+      run(["/usr/bin/security", "add-generic-password", "-U", "-a", os.userInfo().username, "-s", KEYCHAIN_SERVICE, "-w"], {
+        check: true,
+      });
+      summary.push("Keychain: key stored");
+    }
+    say("macOS asks once whether 'security' can read the item. Choose 'Always Allow'.");
+    return;
+  }
+
+  const bifrost = setupBifrostCli();
+  if (!bifrost) return;
+
+  const contexts = bifrostJson(bifrost, "context", "list").data || [];
+  const match = contexts.find((c) => (c.base_url || "").replace(/\/+$/, "") === BASE_URL);
+  if (match) {
+    args.context = match.id;
+    say(`${GREEN}✓ Using Bifrost CLI context '${args.context}'${RESET}`);
+  } else {
+    args.context = DEFAULT_CONTEXT;
+    const cmd = [bifrost, "context", "add", args.context, "--base-url", BASE_URL];
+    if (args.dryRun) {
+      say(`Would add Bifrost CLI context '${args.context}': ${shellJoin(cmd)}`);
+      return;
+    }
+    run(cmd, { capture: true, check: true });
+    say(`${GREEN}✓ Added Bifrost CLI context '${args.context}' for ${BASE_URL}${RESET}`);
+    summary.push(`Bifrost CLI: context '${args.context}' added`);
+  }
+
+  const status = bifrostJson(bifrost, "--context", args.context, "auth", "status");
+  const tokenOk = run(credentialCommand(), { capture: true }).code === 0;
+  if (status.has_enterprise_sso_session && tokenOk) {
+    say(`${GREEN}✓ Signed in with SSO${RESET}`);
+    return;
+  }
+  const cmd = [bifrost, "--context", args.context, "auth", "login"];
+  say(`No working SSO session. Command to run:\n  ${shellJoin(cmd)}`);
+  if (!ask("Sign in now? This opens your browser.")) {
+    if (!args.dryRun) die("SSO mode needs a sign-in. Run the command above, then try again.");
+    return;
+  }
+  if (run(cmd).code !== 0) die("Sign-in failed. Fix the error above and run this script again.");
+  summary.push("Bifrost CLI: signed in");
+}
+
+// ---------- targets ----------
+
+function setupShellEnv() {
+  say(`OpenCode can read the credential only from an environment variable, so ~/.zprofile exports $${ENV_VAR}.`);
+  say(`${DIM}~/.zprofile runs in every login shell, which is how Conductor captures the environment.${RESET}`);
+  if (args.auth === "oauth")
+    say(`${DIM}In SSO mode this asks the gateway for a token, which adds about 1s to each new shell.${RESET}`);
+  const p = path.join(HOME, ".zprofile");
+  const block = `${MARK_BEGIN}\nexport ${ENV_VAR}="$(${shellJoin(credentialCommand())} 2>/dev/null)"\n${MARK_END}\n`;
+  let text = readText(p).replace(
+    new RegExp(`^${escapeRegex(MARK_BEGIN)}\\n[\\s\\S]*?^${escapeRegex(MARK_END)}\\n?`, "gm"),
+    "",
+  );
+  for (const v of [ENV_VAR, ...LEGACY_ENV_VARS]) text = text.replace(new RegExp(`^\\s*export ${v}=.*\\n?`, "gm"), "");
+  text = (text.trim() ? `${text.replace(/\n+$/, "")}\n\n` : "") + block;
+  proposeFile("~/.zprofile", p, text);
+}
+
+// Models the caller may use on Bifrost, and the subset fit for OpenCode with names and limits.
+async function liveOpencodeModels() {
+  const token = run(credentialCommand(), { capture: true }).stdout.trim();
+  const [listing, catalog] = await Promise.all([
+    token ? getJson(`${BASE_URL}/openai/v1/models`, token) : null,
+    getJson(MODELS_DEV_URL),
+  ]);
+  if (!listing || !catalog) return null;
+  const available = new Set((listing.data || []).map((m) => m.id));
+  const usable = {};
+  for (const modelId of [...available].sort()) {
+    const slash = modelId.indexOf("/");
+    const upstream = slash < 0 ? modelId : modelId.slice(0, slash);
+    const name = slash < 0 ? "" : modelId.slice(slash + 1);
+    const info = OPENCODE_UPSTREAMS.includes(upstream) ? catalog[upstream]?.models?.[name] : null;
+    // Dated snapshots duplicate their alias.
+    if (
+      !info ||
+      !info.tool_call ||
+      info.status === "deprecated" ||
+      !(info.modalities?.output ?? ["text"]).includes("text") ||
+      /-\d{4}-?\d{2}-?\d{2}$/.test(name)
+    )
+      continue;
+    const limit = Object.fromEntries(Object.entries(info.limit || {}).filter(([k]) => k === "context" || k === "output"));
+    usable[modelId] = { name: info.name ?? name, limit };
+  }
+  return { available, usable };
+}
+
+async function setupOpencode() {
+  section("OpenCode");
+  if (!which("opencode")) {
+    say(`${DIM}Not installed, skipped.${RESET}`);
+    return;
+  }
+  const p = path.join(HOME, ".config/opencode/opencode.json");
+  const jsonc = p.replace(/\.json$/, ".jsonc");
+  if (!fs.existsSync(p) && fs.existsSync(jsonc)) {
+    warn(`Found ${jsonc}. JSONC is not supported. Edit it by hand.`);
+    return;
+  }
+  let data = loadJson(p);
+  if (data === null) return;
+  setupShellEnv();
+  say();
+  setDefault(data, "$schema", "https://opencode.ai/config.json");
+  const provider = setDefault(setDefault(data, "provider", {}), "bifrost", {});
+  // Must be @ai-sdk/openai (Responses API); GPT-6.1 Sol rejects tools on Chat Completions.
+  provider.npm = "@ai-sdk/openai";
+  setDefault(provider, "name", "Bifrost");
+  const options = setDefault(provider, "options", {});
+  options.baseURL = `${BASE_URL}/openai/v1`;
+  options.apiKey = `{env:${ENV_VAR}}`;
+  if (options.headers && "x-bf-vk" in options.headers) {
+    // The key now goes in apiKey; a literal header value may hold a plaintext key.
+    delete options.headers["x-bf-vk"];
+    if (!Object.keys(options.headers).length) delete options.headers;
+  }
+  const models = setDefault(provider, "models", {});
+  const live = await liveOpencodeModels();
+  if (!live) {
+    warn("Cannot fetch the model list. Adding the default models only.");
+    for (const [id, spec] of Object.entries(OPENCODE_MODELS)) setDefault(models, id, structuredClone(spec));
+  } else {
+    say(`${GREEN}✓ ${Object.keys(live.usable).length} current models with tool support are available to you on Bifrost${RESET}`);
+    for (const id of Object.keys(models)) if (!live.available.has(id)) delete models[id];
+    for (const [id, spec] of Object.entries(live.usable)) {
+      const entry = setDefault(models, id, {});
+      setDefault(entry, "name", spec.name);
+      entry.limit = spec.limit;
+    }
+  }
+  // Without these, OpenCode can fall back to a non-Bifrost provider.
+  for (const [key, fallback] of [["model", OPENCODE_MODEL], ["small_model", OPENCODE_SMALL_MODEL]]) {
+    const current = typeof data[key] === "string" ? data[key] : "";
+    if (current.startsWith("bifrost/") && current.slice(8) in models) continue;
+    const first = Object.keys(models)[0];
+    data[key] = fallback.slice(8) in models || !first ? fallback : `bifrost/${first}`;
+  }
+  proposeJson("OpenCode", p, data);
+
+  say(`\nBifrost MCP server for OpenCode (optional, ${MCP_BLURB}):`);
+  data = loadJson(p);
+  if (data === null) return;
+  const header =
+    args.auth === "key" ? { "x-bf-vk": `{env:${ENV_VAR}}` } : { Authorization: `Bearer {env:${ENV_VAR}}` };
+  setDefault(data, "mcp", {}).bifrost = { type: "remote", url: `${BASE_URL}/mcp`, headers: header };
+  proposeJson("OpenCode MCP", p, data);
+}
+
+function claudeUsesClaudeAiLogin() {
+  try {
+    return JSON.parse(run(["claude", "auth", "status"], { capture: true }).stdout).authMethod === "claude.ai";
+  } catch {
+    return false;
+  }
+}
+
+function setupClaudeCode() {
+  section("Claude Code");
+  if (!which("claude")) {
+    say(`${DIM}Not installed, skipped.${RESET}`);
+    return;
+  }
+  const p = path.join(HOME, ".claude/settings.json");
+  const data = loadJson(p);
+  if (data === null) return;
+
+  if (claudeUsesClaudeAiLogin()) {
+    warn(
+      "Claude Code uses your claude.ai login now. With Bifrost, your organization's claude.ai " +
+        "connectors (Gmail, Drive, Linear and others) stop loading in Claude Code.",
+    );
+    say("  Run 'claude mcp list' to see which ones you use. To get them back later, remove");
+    say("  'apiKeyHelper' from the settings and run /login.");
+  }
+
+  data.apiKeyHelper = shellJoin(credentialCommand());
+  const env = setDefault(data, "env", {});
+  env.ANTHROPIC_BASE_URL = `${BASE_URL}/anthropic`;
+  if (args.auth === "oauth") env.CLAUDE_CODE_API_KEY_HELPER_TTL_MS = String(HELPER_TTL_MS);
+  for (const v of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) {
+    // Both take precedence over apiKeyHelper.
+    if (v in env) {
+      warn(`${p} sets ${v} in its env block. It overrides apiKeyHelper, so Claude Code would not use the Bifrost credential.`);
+      if (ask(`Remove ${v} from the env block?`)) delete env[v];
+      else summary.push(`Claude Code settings: kept ${v} (overrides Bifrost)`);
+    }
+    if (process.env[v]) warn(`${v} is set in your shell. It overrides apiKeyHelper. Unset it.`);
+  }
+  const version = parseVersion(run(["claude", "--version"], { capture: true }).stdout);
+  if (version && compareVersions(version, CLAUDE_TOOL_SEARCH_DEFAULT) < 0) env.ENABLE_TOOL_SEARCH = "true";
+  if ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" in env)
+    warn("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS is set. It forces tool search off. Remove it.");
+  proposeJson("Claude Code settings", p, data);
+
+  say(`\nBifrost MCP server for Claude Code (optional, ${MCP_BLURB}):`);
+  const wanted = { type: "http", url: `${BASE_URL}/mcp`, headersHelper: mcpHeadersCommand() };
+  const current = (loadJson(path.join(HOME, ".claude.json")) || {}).mcpServers?.bifrost;
+  if (deepEqual(current, wanted)) {
+    say(`${GREEN}✓ Claude Code MCP: already up to date${RESET}`);
+    summary.push("Claude Code MCP: unchanged");
+    return;
+  }
+  const exists = run(["claude", "mcp", "get", "bifrost"], { capture: true }).code === 0;
+  const cmds = [
+    ...(exists ? [["claude", "mcp", "remove", "bifrost", "-s", "user"]] : []),
+    ["claude", "mcp", "add-json", "-s", "user", "bifrost", JSON.stringify(wanted)],
+  ];
+  for (const c of cmds) say(`  ${shellJoin(c)}`);
+  if (ask("Run these commands?")) {
+    for (const c of cmds) run(c, { check: c[2] === "add-json" });
+    summary.push("Claude Code MCP: updated");
+  } else {
+    summary.push("Claude Code MCP: skipped");
+  }
+}
+
+function tomlSetTopLevel(text, key, literal) {
+  const split = text.search(/^\s*\[/m);
+  let head = split < 0 ? text : text.slice(0, split);
+  const tail = split < 0 ? "" : text.slice(split);
+  const line = `${key} = ${literal}`;
+  if (new RegExp(`^${key}\\s*=`, "m").test(head)) head = head.replace(new RegExp(`^${key}\\s*=.*$`, "gm"), () => line);
+  else head = `${line}\n${head}`;
+  return head + tail;
+}
+
+function tomlSetTable(text, header, body) {
+  const block = `[${header}]\n${body}\n`;
+  const pattern = new RegExp(`^\\[${escapeRegex(header)}\\]\\n[\\s\\S]*?(?=^\\[|(?![\\s\\S]))`, "m");
+  if (pattern.test(text)) return `${text.replace(pattern, () => `${block}\n`).replace(/\n+$/, "")}\n`;
+  return `${text.replace(/\n+$/, "")}\n\n${block}`;
+}
+
+// Codex parses the proposed config in a scratch home, so a broken file never replaces a working one.
+function tomlValid(text) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-setup-"));
+  try {
+    fs.writeFileSync(path.join(scratch, "config.toml"), text);
+    const res = run(["codex", "mcp", "list"], { capture: true, env: { ...process.env, CODEX_HOME: scratch } });
+    if (res.code === 0) return true;
+    const reason = res.stderr.trim().split("\n").filter((l) => !l.startsWith("WARNING")).join(" ").slice(0, 300);
+    warn(`Codex cannot read the proposed config.toml (${reason}). Edit it by hand.`);
+    return false;
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function setupCodex() {
+  section("Codex");
+  if (!which("codex")) {
+    say(`${DIM}Not installed, skipped.${RESET}`);
+    return;
+  }
+  const p = path.join(HOME, ".codex/config.toml");
+  const cmd = credentialCommand();
+  let text = readText(p);
+  text = tomlSetTopLevel(text, "model_provider", '"bifrost"');
+  text = tomlSetTopLevel(text, "model", `"${CODEX_MODEL}"`);
+  text = tomlSetTable(
+    text,
+    "model_providers.bifrost",
+    ['name = "Bifrost"', `base_url = "${BASE_URL}/openai/v1"`, 'wire_api = "responses"'].join("\n"),
+  );
+  // Codex runs this command itself and again after a 401, so expired SSO tokens refresh.
+  text = tomlSetTable(
+    text,
+    "model_providers.bifrost.auth",
+    [
+      `command = ${JSON.stringify(cmd[0])}`,
+      `args = [${cmd.slice(1).map((x) => JSON.stringify(x)).join(", ")}]`,
+      "timeout_ms = 15000",
+      `refresh_interval_ms = ${HELPER_TTL_MS}`,
+    ].join("\n"),
+  );
+  if (tomlValid(text)) proposeFile("Codex provider", p, text);
+
+  say(`\nBifrost MCP server for Codex (optional, ${MCP_BLURB}):`);
+  text = tomlSetTable(
+    readText(p),
+    "mcp_servers.bifrost",
+    [`url = "${BASE_URL}/mcp"`, `http_headers_helper = ${JSON.stringify(mcpHeadersCommand())}`].join("\n"),
+  );
+  if (tomlValid(text)) proposeFile("Codex MCP", p, text);
+}
+
+function explainClaudeDesktop() {
+  section("Claude Desktop (manual)");
+  if (!fs.existsSync("/Applications/Claude.app")) {
+    say(`${DIM}Not installed, skipped.${RESET}`);
+    return;
+  }
+  say("Claude Desktop needs manual setup. Follow the guide:");
+  say(`  ${CLAUDE_DESKTOP_GUIDE}`);
+}
+
+function scanForPlaintextKeys() {
+  section("Plaintext key check");
+  const candidates = [
+    ".zprofile", ".zshrc", ".claude.json", ".claude/settings.json",
+    ".config/opencode/opencode.json", ".codex/config.toml", ".bifrost/config.json",
+  ].map((f) => path.join(HOME, f));
+  const hits = candidates.filter((p) => fs.existsSync(p) && SECRET.test(fs.readFileSync(p, "latin1")));
+  for (const p of hits) warn(`${p} contains a plaintext key. Remove it and revoke that key in Bifrost.`);
+  if (!hits.length) say(`${GREEN}✓ No plaintext keys in known config files${RESET}`);
+}
+
+function printNextSteps() {
+  section("Summary");
+  for (const line of summary) say(`  ${line}`);
+  section("Next steps");
+  const opencode = which("opencode");
+  if (opencode) {
+    say(`  OpenCode reads $${ENV_VAR}, so first:`);
+    say("    - open a new terminal, so ~/.zprofile runs");
+    say("    - run: opencode service restart   (the service keeps its old environment)");
+    say("    - quit and reopen Conductor, so it captures the new environment");
+    say("    - run this script again to get models that Bifrost adds later");
+  }
+  say("  Verify:");
+  if (which("claude")) {
+    say('    claude -p "Reply with exactly: OK" < /dev/null');
+    say("    claude mcp list | grep bifrost");
+  }
+  if (which("codex")) say('    codex exec --skip-git-repo-check "Reply with exactly: OK" < /dev/null');
+  if (opencode) say('    opencode run "Reply with exactly: OK"');
+  if (args.auth === "oauth" && opencode) {
+    say("  Claude Code and Codex refresh the SSO token by themselves. OpenCode reads it once at start:");
+    say("  if it reports an auth error, open a new terminal and run 'opencode service restart'.");
+  }
+}
+
+async function main() {
+  if (process.platform !== "darwin") die("This script supports macOS only (it uses the Keychain).");
+  if (Number(process.versions.node.split(".")[0]) < 18) die("This script needs Node.js 18 or later.");
+  let parsed;
+  try {
+    parsed = parseArgs({
+      options: { auth: { type: "string" }, "dry-run": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    }).values;
+  } catch (e) {
+    die(`${e.message}\n\n${USAGE}`);
+  }
+  if (parsed.help) {
+    say(USAGE);
+    return;
+  }
+  if (parsed.auth && !["oauth", "key"].includes(parsed.auth)) die(`--auth must be oauth or key.\n\n${USAGE}`);
+  args.auth = parsed.auth ?? null;
+  args.dryRun = Boolean(parsed["dry-run"]);
+
+  if (!args.auth) {
+    say("How do you want to sign in to Bifrost?");
+    say("  1. SSO with the Bifrost CLI (recommended: no key to handle, requests show your name)");
+    say("  2. A virtual key in the macOS Keychain (not recommended: only if you cannot sign in with a browser)");
+    let choice = input("Choose [1]: ").trim();
+    while (!["", "1", "2"].includes(choice)) choice = input("Type 1 or 2 [1]: ").trim();
+    args.auth = choice === "2" ? "key" : "oauth";
+  }
+
+  say(`${BOLD}Bifrost setup${RESET}  gateway: ${BASE_URL}  auth: ${args.auth}${args.dryRun ? "  (dry run)" : ""}`);
+  say("Each change shows a diff and asks before it writes. Changed files get a .bak copy.");
+
+  setupAuth();
+  await setupOpencode();
+  setupClaudeCode();
+  setupCodex();
+  explainClaudeDesktop();
+  scanForPlaintextKeys();
+  printNextSteps();
+}
+
+await main();

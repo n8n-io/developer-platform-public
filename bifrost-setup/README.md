@@ -1,0 +1,66 @@
+# Bifrost setup for coding agents
+
+This script sets up Claude Code, Codex, and OpenCode on macOS to send their requests through the n8n Bifrost gateway (`https://bifrost.n8n.cloud`). Conductor uses the same configuration files, so its agents also use Bifrost.
+
+## Requirements
+
+- macOS
+- Node.js 18 or later
+- Access to the n8n Bifrost gateway
+
+## Run the script
+
+```bash
+curl -fsSLo bifrost-setup.mjs https://raw.githubusercontent.com/n8n-io/developer-platform-public/main/bifrost-setup/bifrost-setup.mjs
+node bifrost-setup.mjs
+```
+
+Do not pipe the script into `node`. The script reads your answers from standard input.
+
+| Option | Description |
+| --- | --- |
+| `--auth oauth` | Sign in with SSO through the Bifrost CLI. This is the recommended method. |
+| `--auth key` | Use a virtual key from the macOS Keychain. Use this method only on machines without browser sign-in. |
+| `--dry-run` | Show the changes. Do not write files. |
+| `--help` | Show the options. |
+
+If you do not give `--auth`, the script asks you which method to use. Press Enter to select SSO.
+
+## Sign-in methods
+
+- **SSO (recommended).** The script offers to install or update the Bifrost CLI. Then it adds a CLI context for `bifrost.n8n.cloud` and opens the browser sign-in if necessary. The agents get a short-lived token from `bifrost auth print-token`. Bifrost applies your access profile to each request.
+- **Virtual key.** The script stores the key in the macOS Keychain. The agents read it with `security find-generic-password`.
+
+No configuration file contains the token or the key. The files contain only the command that gets the credential.
+
+## Changes
+
+| Tool | Change | Optional Bifrost MCP server |
+| --- | --- | --- |
+| OpenCode | Adds a `bifrost` provider with the models that Bifrost makes available to you. Sets `model` and `small_model` if they are missing. Exports `BIFROST_TOKEN` from `~/.zprofile`, because OpenCode can read the credential only from an environment variable. | `mcp.bifrost` |
+| Claude Code | Sets `apiKeyHelper` and `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`. Does not set a model. | User-scope server with a `headersHelper` |
+| Codex | Adds a `bifrost` provider to `~/.codex/config.toml` with an auth command, so Codex gets a new token when the old token expires. | `[mcp_servers.bifrost]` with `http_headers_helper` |
+| Claude Desktop | No change. The script shows a link to the manual setup guide. | None |
+
+The Bifrost MCP server gives the agents read-only tools for the internal n8n instance.
+
+## Safety
+
+- Before each change, the script shows a diff and asks for approval. The default answer is no.
+- Before the script writes a file, it makes a `.bak-<timestamp>` copy.
+- The script keeps your other settings, custom model names, and model selections.
+- Before the script writes `~/.codex/config.toml`, Codex reads the new file. If Codex cannot read it, the script does not write it.
+- You can run the script again. It does not change files that are already correct. A new run also adds new models to OpenCode.
+
+## After the run
+
+1. Open a new terminal, so that `~/.zprofile` runs.
+2. Run `opencode service restart`. The OpenCode service keeps its old environment until it restarts.
+3. Quit and open Conductor again, so that it gets the new environment.
+4. Do the checks that the script shows at the end.
+
+## Known limits
+
+- When Claude Code uses Bifrost, the claude.ai connectors of your organization do not load in Claude Code. To get them back, remove `apiKeyHelper` from `~/.claude/settings.json` and run `/login`.
+- OpenCode reads the SSO token one time, when it starts. If OpenCode shows an authentication error, open a new terminal and run `opencode service restart`.
+- The first call to an MCP tool can return a sign-in link for the n8n instance. Open the link, sign in, and try again.
