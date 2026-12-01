@@ -256,32 +256,42 @@ function cleanPi() {
         delete models.providers[name];
         gone.push(name);
       }
-    if (gone.length) {
-      if (!Object.keys(models.providers).length) delete models.providers;
-      out.push([path.join(PI_DIR, "models.json"), json(models), gone.map((n) => `- providers.${n}`)]);
-    }
+    if (gone.length) out.push([path.join(PI_DIR, "models.json"), json(models), gone.map((n) => `- providers.${n}`)]);
   }
+  // The setup always uses the name "bifrost", so settings left by an earlier run still match without models.json.
+  const names = new Set(gone);
+  if (!models?.providers?.bifrost) names.add("bifrost");
+  const ofBifrost = (id) => [...names].some((n) => String(id).startsWith(`${n}/`));
   const settings = readJson(path.join(PI_DIR, "settings.json"));
-  if (settings && gone.length) {
+  if (settings) {
     const removed = [];
-    if (gone.includes(settings.defaultProvider)) {
-      removed.push(`- defaultProvider (${settings.defaultProvider})`, `- defaultModel (${settings.defaultModel})`);
+    if (names.has(settings.defaultProvider)) {
+      removed.push(`- defaultProvider (${settings.defaultProvider})`);
+      if ("defaultModel" in settings) removed.push(`- defaultModel (${settings.defaultModel})`);
       delete settings.defaultProvider;
       delete settings.defaultModel;
     }
     if (Array.isArray(settings.enabledModels)) {
-      const kept = settings.enabledModels.filter((m) => !gone.some((n) => String(m).startsWith(`${n}/`)));
+      const kept = settings.enabledModels.filter((m) => !ofBifrost(m));
       if (kept.length !== settings.enabledModels.length) {
         removed.push("- enabledModels entries for Bifrost");
         if (kept.length) settings.enabledModels = kept;
         else delete settings.enabledModels;
       }
     }
+    if (settings.modelThinkingLevels && typeof settings.modelThinkingLevels === "object") {
+      const kept = Object.fromEntries(Object.entries(settings.modelThinkingLevels).filter(([m]) => !ofBifrost(m)));
+      if (Object.keys(kept).length !== Object.keys(settings.modelThinkingLevels).length) {
+        removed.push("- modelThinkingLevels entries for Bifrost");
+        if (Object.keys(kept).length) settings.modelThinkingLevels = kept;
+        else delete settings.modelThinkingLevels;
+      }
+    }
     if (removed.length) out.push([path.join(PI_DIR, "settings.json"), json(settings), removed]);
   }
   const auth = readJson(path.join(PI_DIR, "auth.json"));
   if (auth) {
-    const keys = Object.keys(auth).filter((k) => gone.includes(k) || TOKEN.test(JSON.stringify(auth[k])));
+    const keys = Object.keys(auth).filter((k) => names.has(k) || TOKEN.test(JSON.stringify(auth[k])));
     for (const k of keys) delete auth[k];
     if (keys.length) out.push([path.join(PI_DIR, "auth.json"), json(auth), keys.map((k) => `- ${k} (stored key)`)]);
   }
@@ -554,7 +564,7 @@ function printNextSteps() {
   say("  3. Quit and reopen Conductor, so it reads the new environment.");
   say("  4. Claude Code: running sessions lose access. Start claude and run /login to use your claude.ai account.");
   say("  5. Codex: run 'codex login' if Codex asks for a sign-in.");
-  say("  6. Cursor is not changed. If you set it up for Bifrost, turn off Override OpenAI Base URL in Settings > Models.");
+  say("  6. Cursor app settings are not changed. If you set them up for Bifrost, turn off Override OpenAI Base URL in Settings > Models.");
   say("     Claude Desktop is not changed. Choose the Anthropic sign-in on its sign-in screen to leave gateway mode.");
   say("  7. If you used a virtual key, revoke it in the Bifrost dashboard.");
   say(`  Copies of the changed files: ${tilde(BACKUP_DIR)}`);

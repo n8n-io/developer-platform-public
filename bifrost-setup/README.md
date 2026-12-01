@@ -64,7 +64,7 @@ The Bifrost MCP server gives the agents read-only tools for the internal n8n ins
 - Before the script writes a file, it makes a `.bak-<timestamp>` copy.
 - The script keeps your other settings, custom model names, and model selections.
 - Before the script writes `~/.codex/config.toml`, Codex reads the new file. If Codex cannot read it, the script does not write it.
-- You can run the script again. It does not change files that are already correct. A new run also adds new models to OpenCode.
+- You can run the script again. It does not change files that are already correct. A new run also adds new models to OpenCode and Pi.
 
 ## Cursor
 

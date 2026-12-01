@@ -265,12 +265,13 @@ function unifiedDiff(a, b, fromFile, toFile, context = 3) {
   return out;
 }
 
+// Returns "unchanged", "applied", "skipped", or "dry-run".
 function proposeFile(name, p, newText) {
   const oldText = readText(p);
   if (oldText === newText) {
     say(`${GREEN}✓ ${name}: already up to date${RESET}`);
     summary.push(`${name}: unchanged`);
-    return;
+    return "unchanged";
   }
   say(`Proposed change to ${p}:`);
   for (const line of unifiedDiff(splitLines(oldText), splitLines(newText), `${p} (current)`, `${p} (proposed)`)) {
@@ -279,7 +280,7 @@ function proposeFile(name, p, newText) {
   }
   if (!ask(`Apply change to ${p}?`)) {
     summary.push(`${name}: skipped`);
-    return;
+    return args.dryRun ? "dry-run" : "skipped";
   }
   const existed = fs.existsSync(p);
   const mode = existed ? fs.statSync(p).mode & 0o777 : 0o600;
@@ -294,6 +295,7 @@ function proposeFile(name, p, newText) {
   fs.chmodSync(tmp, mode);
   fs.renameSync(tmp, p);
   summary.push(`${name}: updated`);
+  return "applied";
 }
 
 function loadJson(p) {
@@ -311,9 +313,9 @@ function proposeJson(name, p, data) {
   if (fs.existsSync(p) && deepEqual(JSON.parse(fs.readFileSync(p, "utf8")), data)) {
     say(`${GREEN}✓ ${name}: already up to date${RESET}`);
     summary.push(`${name}: unchanged`);
-    return;
+    return "unchanged";
   }
-  proposeFile(name, p, `${JSON.stringify(data, null, 2)}\n`);
+  return proposeFile(name, p, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 // ---------- auth ----------
@@ -452,14 +454,14 @@ function liveModels() {
   return liveModelsCache;
 }
 
+// Returns null for any unusable answer, so callers keep the configured models instead of removing them.
 async function fetchLiveModels() {
   const token = run(credentialCommand(), { capture: true }).stdout.trim();
-  const [listing, catalog] = await Promise.all([
-    token ? getJson(`${BASE_URL}/openai/v1/models`, token) : null,
-    getJson(MODELS_DEV_URL),
-  ]);
-  if (!listing || !catalog) return null;
-  const available = new Set((listing.data || []).map((m) => m.id));
+  if (!token) return null;
+  const [listing, catalog] = await Promise.all([getJson(`${BASE_URL}/openai/v1/models`, token), getJson(MODELS_DEV_URL)]);
+  if (!Array.isArray(listing?.data) || !catalog || typeof catalog !== "object") return null;
+  const available = new Set(listing.data.map((m) => m?.id).filter((id) => typeof id === "string"));
+  if (!available.size) return null;
   const usable = {};
   for (const modelId of [...available].sort()) {
     const slash = modelId.indexOf("/");
@@ -483,7 +485,7 @@ async function fetchLiveModels() {
       image: (info.modalities?.input ?? []).includes("image"),
     };
   }
-  return { available, usable };
+  return Object.keys(usable).length ? { available, usable } : null;
 }
 
 async function setupOpencode() {
@@ -691,29 +693,40 @@ async function setupPi() {
     say(`${DIM}Not installed, skipped.${RESET}`);
     return;
   }
-  const command = `!${shellJoin(credentialCommand())}`;
-
   // Pi prefers a stored auth.json key over models.json, so a stored Bifrost key would hide the new setting.
   const authPath = path.join(PI_DIR, "auth.json");
   const auth = loadJson(authPath);
   if (auth?.bifrost) {
-    warn(`${authPath} stores a Bifrost key in plain text. It overrides the setting below.`);
-    if (ask("Remove the stored Bifrost key from auth.json?")) {
-      delete auth.bifrost;
-      proposeJson("Pi stored key", authPath, auth);
-    } else summary.push("Pi: kept the stored Bifrost key (overrides the setup)");
+    warn(`${authPath} stores a Bifrost key in plain text. Pi uses that key before the setting below. Remove it:`);
+    delete auth.bifrost;
+    if (proposeJson("Pi stored key", authPath, auth) === "skipped") summary.push("Pi: kept the stored Bifrost key (overrides the setup)");
   }
 
   const modelsPath = path.join(PI_DIR, "models.json");
   const config = loadJson(modelsPath);
-  if (config === null) return;
+  if (config !== null) await setupPiModels(modelsPath, config);
+
+  say(`\nBifrost MCP server for Pi (optional, ${MCP_BLURB}):`);
+  const mcpPath = path.join(PI_DIR, "mcp.json");
+  const mcp = loadJson(mcpPath);
+  if (mcp === null) return;
+  // Pi runs a !command header value on each connection, so an expired SSO token is replaced.
+  const headers =
+    args.auth === "key"
+      ? { "x-bf-vk": `!${shellJoin(credentialCommand())}` }
+      : { Authorization: `!printf 'Bearer %s' "$(${shellJoin(credentialCommand())})"` };
+  setDefault(mcp, "mcpServers", {}).bifrost = { url: `${BASE_URL}/mcp`, headers };
+  proposeJson("Pi MCP", mcpPath, mcp);
+}
+
+async function setupPiModels(modelsPath, config) {
   setDefault(config, "$schema", "https://pi.dev/schemas/models.schema.json");
   const provider = setDefault(setDefault(config, "providers", {}), "bifrost", {});
   setDefault(provider, "name", "Bifrost");
   provider.baseUrl = `${BASE_URL}/openai/v1`;
   // GPT-6.1 Sol rejects tools on Chat Completions; the Responses API works for all Bifrost models.
   provider.api = "openai-responses";
-  provider.apiKey = command;
+  provider.apiKey = `!${shellJoin(credentialCommand())}`;
   provider.authHeader = true;
   if (provider.headers && "x-bf-vk" in provider.headers) {
     delete provider.headers["x-bf-vk"];
@@ -725,7 +738,8 @@ async function setupPi() {
     warn("Cannot fetch the model list. Adding the default models only.");
     for (const [id, spec] of Object.entries(OPENCODE_MODELS))
       if (!models.some((m) => m.id === id))
-        models.push({ id, name: spec.name, contextWindow: spec.limit.context, maxTokens: spec.limit.output });
+        // All default models support thinking and image input.
+        models.push({ id, name: spec.name, contextWindow: spec.limit.context, maxTokens: spec.limit.output, reasoning: true, input: ["text", "image"] });
   } else {
     say(`${GREEN}✓ ${Object.keys(live.usable).length} current models with tool support are available to you on Bifrost${RESET}`);
     for (let i = models.length - 1; i >= 0; i--) if (!live.available.has(models[i].id)) models.splice(i, 1);
@@ -740,31 +754,23 @@ async function setupPi() {
     }
   }
   provider.models = models;
-  proposeJson("Pi models", modelsPath, config);
+  const result = proposeJson("Pi models", modelsPath, config);
+  // A default that names a provider Pi does not have would stop Pi at startup.
+  if (result === "skipped" || !models.length) {
+    say(`${DIM}Pi settings: skipped, because models.json has no Bifrost models.${RESET}`);
+    return;
+  }
 
   const settingsPath = path.join(PI_DIR, "settings.json");
   const settings = loadJson(settingsPath);
-  if (settings !== null) {
-    const ids = new Set(models.map((m) => m.id));
-    // Without these, Pi can start on a provider that does not use Bifrost.
-    if (settings.defaultProvider !== "bifrost" || !ids.has(settings.defaultModel)) {
-      settings.defaultProvider = "bifrost";
-      settings.defaultModel = ids.has(PI_MODEL) || !models.length ? PI_MODEL : models[0].id;
-    }
-    proposeJson("Pi settings", settingsPath, settings);
+  if (settings === null) return;
+  const ids = new Set(models.map((m) => m.id));
+  // Without these, Pi can start on a provider that does not use Bifrost.
+  if (settings.defaultProvider !== "bifrost" || !ids.has(settings.defaultModel)) {
+    settings.defaultProvider = "bifrost";
+    settings.defaultModel = ids.has(PI_MODEL) ? PI_MODEL : models[0].id;
   }
-
-  say(`\nBifrost MCP server for Pi (optional, ${MCP_BLURB}):`);
-  const mcpPath = path.join(PI_DIR, "mcp.json");
-  const mcp = loadJson(mcpPath);
-  if (mcp === null) return;
-  // Pi runs a !command header value on each connection, so an expired SSO token is replaced.
-  const headers =
-    args.auth === "key"
-      ? { "x-bf-vk": `!${shellJoin(credentialCommand())}` }
-      : { Authorization: `!printf 'Bearer %s' "$(${shellJoin(credentialCommand())})"` };
-  setDefault(mcp, "mcpServers", {}).bifrost = { url: `${BASE_URL}/mcp`, headers };
-  proposeJson("Pi MCP", mcpPath, mcp);
+  proposeJson("Pi settings", settingsPath, settings);
 }
 
 function explainCursor() {
@@ -814,8 +820,8 @@ function printNextSteps() {
     say("    - open a new terminal, so ~/.zprofile runs");
     say("    - run: opencode service restart   (the service keeps its old environment)");
     say("    - quit and reopen Conductor, so it captures the new environment");
-    say("    - run this script again to get models that Bifrost adds later");
   }
+  if (opencode || which("pi")) say("  Run this script again to get models that Bifrost adds later (OpenCode and Pi).");
   say("  Verify:");
   if (which("claude")) {
     say('    claude -p "Reply with exactly: OK" < /dev/null');
@@ -825,7 +831,7 @@ function printNextSteps() {
   if (which("pi")) say('    pi -p "Reply with exactly: OK" < /dev/null');
   if (opencode) say('    opencode run "Reply with exactly: OK"');
   if (args.auth === "oauth" && opencode) {
-    say("  Claude Code and Codex refresh the SSO token by themselves. OpenCode reads it once at start:");
+    say("  Claude Code, Codex, and Pi refresh the SSO token by themselves. OpenCode reads it once at start:");
     say("  if it reports an auth error, open a new terminal and run 'opencode service restart'.");
   }
 }
