@@ -33,6 +33,8 @@ const CLAUDE_STATE = path.join(HOME, ".claude.json");
 const CODEX_CONFIG = path.join(HOME, ".codex/config.toml");
 const CODEX_AUTH = path.join(HOME, ".codex/auth.json");
 const OPENCODE_CONFIG = path.join(HOME, ".config/opencode/opencode.json");
+const PI_DIR = path.join(HOME, ".pi/agent");
+const CURSOR_MCP = path.join(HOME, ".cursor/mcp.json");
 const GATEWAY_ONLY_MODEL = /^(openai|openrouter|vertex|gemini|azure|bedrock|mistral|groq|xai)\//;
 const CLAUDE_MODEL_ENV = [
   "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -242,6 +244,56 @@ function cleanOpencode(data) {
   return removed;
 }
 
+// Pi files that point at Bifrost: providers in models.json, then everything that refers to them.
+function cleanPi() {
+  const out = [];
+  const json = (data) => `${JSON.stringify(data, null, 2)}\n`;
+  const models = readJson(path.join(PI_DIR, "models.json"));
+  const gone = [];
+  if (models?.providers) {
+    for (const [name, p] of Object.entries(models.providers))
+      if (HOST.test(p?.baseUrl ?? "")) {
+        delete models.providers[name];
+        gone.push(name);
+      }
+    if (gone.length) {
+      if (!Object.keys(models.providers).length) delete models.providers;
+      out.push([path.join(PI_DIR, "models.json"), json(models), gone.map((n) => `- providers.${n}`)]);
+    }
+  }
+  const settings = readJson(path.join(PI_DIR, "settings.json"));
+  if (settings && gone.length) {
+    const removed = [];
+    if (gone.includes(settings.defaultProvider)) {
+      removed.push(`- defaultProvider (${settings.defaultProvider})`, `- defaultModel (${settings.defaultModel})`);
+      delete settings.defaultProvider;
+      delete settings.defaultModel;
+    }
+    if (Array.isArray(settings.enabledModels)) {
+      const kept = settings.enabledModels.filter((m) => !gone.some((n) => String(m).startsWith(`${n}/`)));
+      if (kept.length !== settings.enabledModels.length) {
+        removed.push("- enabledModels entries for Bifrost");
+        if (kept.length) settings.enabledModels = kept;
+        else delete settings.enabledModels;
+      }
+    }
+    if (removed.length) out.push([path.join(PI_DIR, "settings.json"), json(settings), removed]);
+  }
+  const auth = readJson(path.join(PI_DIR, "auth.json"));
+  if (auth) {
+    const keys = Object.keys(auth).filter((k) => gone.includes(k) || TOKEN.test(JSON.stringify(auth[k])));
+    for (const k of keys) delete auth[k];
+    if (keys.length) out.push([path.join(PI_DIR, "auth.json"), json(auth), keys.map((k) => `- ${k} (stored key)`)]);
+  }
+  for (const p of [path.join(PI_DIR, "mcp.json"), CURSOR_MCP]) {
+    const mcp = readJson(p);
+    const names = Object.keys(mcp?.mcpServers ?? {}).filter((n) => mcpIsBifrost(mcp.mcpServers[n]));
+    for (const n of names) delete mcp.mcpServers[n];
+    if (names.length) out.push([p, json(mcp), names.map((n) => `- mcpServers.${n}`)]);
+  }
+  return out;
+}
+
 function claudeMcpEntries(state) {
   const entries = [];
   for (const [name, server] of Object.entries(state?.mcpServers ?? {}))
@@ -312,6 +364,8 @@ function plan() {
     const removed = cleanOpencode(opencode);
     if (removed.length) add(OPENCODE_CONFIG, `${JSON.stringify(opencode, null, 2)}\n`, removed.map((r) => `- ${r}`));
   }
+  for (const [p, text, details] of cleanPi()) add(p, text, details);
+
   const jsonc = OPENCODE_CONFIG.replace(/\.json$/, ".jsonc");
   if (MENTION.test(readText(jsonc) ?? "")) warn(`${tilde(jsonc)} mentions Bifrost. The script cannot edit JSONC. Clean it by hand.`);
 
@@ -336,7 +390,8 @@ function plan() {
   const launchd = ENV_VARS.filter((v) => run(["launchctl", "getenv", v]).stdout.trim());
 
   const oldBackups = [];
-  for (const p of [...SHELL_FILES.map((f) => path.join(HOME, f)), CLAUDE_SETTINGS, CODEX_CONFIG, OPENCODE_CONFIG]) {
+  const piFiles = ["models.json", "settings.json", "auth.json", "mcp.json"].map((f) => path.join(PI_DIR, f));
+  for (const p of [...SHELL_FILES.map((f) => path.join(HOME, f)), CLAUDE_SETTINGS, CODEX_CONFIG, OPENCODE_CONFIG, ...piFiles]) {
     const dir = path.dirname(p);
     if (!fs.existsSync(dir)) continue;
     for (const f of fs.readdirSync(dir).sort())
@@ -499,7 +554,8 @@ function printNextSteps() {
   say("  3. Quit and reopen Conductor, so it reads the new environment.");
   say("  4. Claude Code: running sessions lose access. Start claude and run /login to use your claude.ai account.");
   say("  5. Codex: run 'codex login' if Codex asks for a sign-in.");
-  say("  6. Claude Desktop is not changed. Choose the Anthropic sign-in on its sign-in screen to leave gateway mode.");
+  say("  6. Cursor is not changed. If you set it up for Bifrost, turn off Override OpenAI Base URL in Settings > Models.");
+  say("     Claude Desktop is not changed. Choose the Anthropic sign-in on its sign-in screen to leave gateway mode.");
   say("  7. If you used a virtual key, revoke it in the Bifrost dashboard.");
   say(`  Copies of the changed files: ${tilde(BACKUP_DIR)}`);
 }
