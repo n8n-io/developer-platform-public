@@ -1,6 +1,6 @@
 # Bifrost setup for coding agents
 
-This script sets up Claude Code, Codex, and OpenCode on macOS to send their requests through the n8n Bifrost gateway (`https://bifrost.n8n.cloud`). Conductor uses the same configuration files, so its agents also use Bifrost.
+This script sets up Claude Code, Codex, OpenCode, and Pi on macOS to send their requests through the n8n Bifrost gateway (`https://bifrost.n8n.cloud`). Conductor uses the same configuration files, so its agents also use Bifrost.
 
 ## Requirements
 
@@ -51,7 +51,9 @@ No configuration file contains the token or the key. The files contain only the 
 | --- | --- | --- |
 | OpenCode | Adds a `bifrost` provider with the models that Bifrost makes available to you. Sets `model` and `small_model` if they are missing. Exports `BIFROST_TOKEN` from `~/.zprofile`, because OpenCode can read the credential only from an environment variable. | `mcp.bifrost` |
 | Claude Code | Sets `apiKeyHelper` and `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`. Does not set a model. | User-scope server with a `headersHelper` |
+| Pi | Adds a `bifrost` provider to `~/.pi/agent/models.json` with the models that Bifrost makes available to you. Its `apiKey` is a `!command`, so Pi gets a current token for each request. Sets `defaultProvider` and `defaultModel` in `settings.json` if they do not point to an available Bifrost model. Removes a Bifrost key that `bifrost configure` stored in plain text in `auth.json`, because that key has priority. | `mcpServers.bifrost` in `~/.pi/agent/mcp.json` |
 | Codex | Adds a `bifrost` provider to `~/.codex/config.toml` with an auth command, so Codex gets a new token when the old token expires. | `[mcp_servers.bifrost]` with `http_headers_helper` |
+| Cursor | No change. Cursor keeps its model settings in the app. The script shows the manual steps. | None |
 | Claude Desktop | No change. The script shows a link to the manual setup guide. | None |
 
 The Bifrost MCP server gives the agents read-only tools for the internal n8n instance.
@@ -62,7 +64,19 @@ The Bifrost MCP server gives the agents read-only tools for the internal n8n ins
 - Before the script writes a file, it makes a `.bak-<timestamp>` copy.
 - The script keeps your other settings, custom model names, and model selections.
 - Before the script writes `~/.codex/config.toml`, Codex reads the new file. If Codex cannot read it, the script does not write it.
-- You can run the script again. It does not change files that are already correct. A new run also adds new models to OpenCode.
+- You can run the script again. It does not change files that are already correct. A new run also adds new models to OpenCode and Pi.
+
+## Cursor
+
+Cursor cannot use SSO. Its API key field takes a fixed key, and the Bifrost route for Cursor accepts only a virtual key. To use Cursor with Bifrost:
+
+1. Get a virtual key at `https://bifrost.n8n.cloud/workspace/governance/virtual-keys`.
+2. In Cursor, open **Settings > Models**.
+3. Enter the virtual key in **OpenAI API Key**.
+4. Turn on **Override OpenAI Base URL** and enter `https://bifrost.n8n.cloud/cursor`.
+5. Add Bifrost models in the `provider/model` format, for example `openai/gpt-6.1-sol`.
+
+The base URL applies to all OpenAI models in Cursor. Keep the key only in Cursor. Do not put it in a file.
 
 ## After the run
 
@@ -97,8 +111,8 @@ Run the script in a terminal, not in a Claude Code or Conductor session that use
 The script shows all changes and asks one time before it removes them. The default answer is no. It removes only entries that point to `bifrost.n8n.cloud`, to the Bifrost CLI in `~/.bifrost/bin`, to `BIFROST_TOKEN` or `BIFROST_VK`, or to the `bifrost-vk` Keychain item:
 
 - The Bifrost lines in the shell files, for example `~/.zprofile` and `~/.zshrc`.
-- The Bifrost settings in `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json`, and `~/.config/opencode/opencode.json`.
-- The Bifrost MCP servers of Claude Code, Codex, and OpenCode.
+- The Bifrost settings in `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json`, `~/.config/opencode/opencode.json`, and the Pi files in `~/.pi/agent/`.
+- The Bifrost MCP servers of Claude Code, Codex, OpenCode, Pi, and Cursor (`~/.cursor/mcp.json`). The script does not change the Cursor app settings. Turn off **Override OpenAI Base URL** in Cursor yourself.
 - The Bifrost CLI: it signs out, deletes the `bifrost-cli` and `bifrost-vk` Keychain items, and deletes `~/.bifrost`.
 
 Before it changes a file, the script copies the file to `~/.bifrost-uninstall-backup-<timestamp>/`. You can run the script again. If there is nothing to remove, it changes nothing.
