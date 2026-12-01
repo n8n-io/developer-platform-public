@@ -17,11 +17,7 @@ const USAGE = `Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
 
 const BASE_URL = "https://bifrost.n8n.cloud";
 const KEYCHAIN_SERVICE = "bifrost-vk";
-const ENV_VAR = "BIFROST_TOKEN";
-const LEGACY_ENV_VARS = ["BIFROST_VK"];
 const DEFAULT_CONTEXT = "n8n";
-const MARK_BEGIN = "# >>> bifrost-setup >>>";
-const MARK_END = "# <<< bifrost-setup <<<";
 // First Claude Code release with tool search on by default behind a gateway.
 const CLAUDE_TOOL_SEARCH_DEFAULT = [2, 1, 304];
 // Re-run credential helpers every 15 minutes, as Bifrost recommends.
@@ -458,32 +454,6 @@ function setupAuth() {
 }
 
 // ---------- targets ----------
-
-// No tool reads $BIFROST_TOKEN any more, so an export from an earlier setup only slows down each new shell.
-function removeShellExport() {
-  const confD = path.join(HOME, ".config/fish/conf.d");
-  const files = [
-    ".zprofile",
-    ".config/fish/config.fish",
-    ...(fs.existsSync(confD) ? fs.readdirSync(confD).filter((f) => f.endsWith(".fish")).map((f) => `.config/fish/conf.d/${f}`) : []),
-  ];
-  const vars = [ENV_VAR, ...LEGACY_ENV_VARS].join("|");
-  let first = true;
-  for (const f of files) {
-    const p = path.join(HOME, f);
-    const before = readText(p);
-    let text = before.replace(
-      new RegExp(`^${escapeRegex(MARK_BEGIN)}\\n[\\s\\S]*?^${escapeRegex(MARK_END)}\\n?`, "gm"),
-      "",
-    );
-    // zsh and bash use "export NAME=", fish uses "set -gx NAME".
-    text = text.replace(new RegExp(`^\\s*(export\\s+(${vars})=|set\\s+(-\\S+\\s+)*(${vars})\\b).*\\n?`, "gm"), "");
-    if (text === before) continue;
-    if (first) say(`No tool needs $${ENV_VAR} any more. Remove the old export:`);
-    first = false;
-    proposeFile(`~/${f}`, p, text.trim() ? `${text.replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "")}\n` : "");
-  }
-}
 
 let liveModelsCache;
 
@@ -987,7 +957,6 @@ async function main() {
   say("Each change shows a diff and asks before it writes (Enter = yes). Changed files get a .bak copy.");
 
   setupAuth();
-  removeShellExport();
   await setupOpencode();
   await setupPi();
   setupClaudeCode();

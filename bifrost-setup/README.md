@@ -84,7 +84,7 @@ The base URL applies to all OpenAI models in Cursor. Keep the key only in Cursor
 2. Quit and open Conductor again.
 3. Do the checks that the script shows at the end.
 
-No tool needs an environment variable, so the setup works the same in zsh, bash, and fish. If an earlier setup exported `BIFROST_TOKEN` or `BIFROST_VK` (in `~/.zprofile`, `~/.config/fish/config.fish`, or `~/.config/fish/conf.d/`), the script offers to remove the export.
+No tool needs an environment variable, so the setup works the same in zsh, bash, and fish.
 
 ## Known limits
 
