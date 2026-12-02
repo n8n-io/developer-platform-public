@@ -102,9 +102,18 @@ function stripJsonc(text) {
       i = text.indexOf("*/", i + 2);
       if (i < 0) break;
       i++;
+    } else if (c === ",") {
+      let j = i + 1;
+      while (j < text.length) {
+        if (/\s/.test(text[j])) j++;
+        else if (text[j] === "/" && text[j + 1] === "/") while (j < text.length && text[j] !== "\n") j++;
+        else if (text[j] === "/" && text[j + 1] === "*") j = text.indexOf("*/", j + 2) < 0 ? text.length : text.indexOf("*/", j + 2) + 2;
+        else break;
+      }
+      if (text[j] !== "}" && text[j] !== "]") out += c;
     } else out += c;
   }
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  return out;
 }
 
 function readJson(p) {
@@ -539,6 +548,7 @@ function apply(p, args) {
   for (const f of p.files) backup(f.path);
   if (p.mcp.length) backup(CLAUDE_STATE);
   if (fs.existsSync(BIFROST_DIR)) backup(BIFROST_DIR);
+  if (p.dirs.includes(OPENCODE_PLUGIN_DIR)) backup(OPENCODE_PLUGIN_DIR);
 
   // Sign out first: it needs the CLI binary and its keychain items.
   for (const c of p.logout)
