@@ -49,6 +49,7 @@ const OPENCODE_DIR = path.join(HOME, ".config/opencode");
 const OPENCODE_PLUGIN_DIR = path.join(OPENCODE_DIR, "plugins/bifrost-auth");
 // The plugin replaces this value on each request. Without the plugin, a set BIFROST_TOKEN still works.
 const OPENCODE_KEY_FALLBACK = "{env:BIFROST_TOKEN}";
+const CLAUDE_STATE = path.join(HOME, ".claude.json");
 const PI_DIR = path.join(HOME, ".pi/agent");
 const PI_MODEL = "openai/gpt-6.1-sol";
 const VIRTUAL_KEYS_URL = `${BASE_URL}/workspace/governance/virtual-keys`;
@@ -730,6 +731,137 @@ function claudeUsesClaudeAiLogin() {
   }
 }
 
+const tilde = (p) => (p === HOME || p.startsWith(`${HOME}/`) ? `~${p.slice(HOME.length)}` : p);
+
+function remoteHost(url) {
+  try {
+    const u = new URL(url);
+    return ["http:", "https:"].includes(u.protocol) ? u.hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+const isLoopback = (host) => ["localhost", "[::1]", "0.0.0.0"].includes(host) || /^127(\.\d{1,3}){3}$/.test(host);
+// Anthropic-hosted connectors work only through the claude.ai login.
+const isAnthropicHosted = (host) => /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(host);
+
+// Connected claude.ai connectors, from lines like "claude.ai Linear: https://mcp.linear.app/mcp - ✔ Connected".
+function claudeAiConnectors() {
+  say(`${DIM}Reading your claude.ai connectors (claude mcp list)...${RESET}`);
+  const out = run(["claude", "mcp", "list"], { capture: true }).stdout;
+  const found = [];
+  for (const line of out.split("\n")) {
+    const m = /^claude\.ai (.+?): (\S+).* - (.*)$/.exec(line.trim());
+    if (!m || !/connected/i.test(m[3]) || /not connected|disconnected/i.test(m[3])) continue;
+    const host = remoteHost(m[2]);
+    if (!host || isAnthropicHosted(host)) continue;
+    const name = m[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "connector";
+    // An http server does not fall back to SSE.
+    const type = new URL(m[2]).pathname.replace(/\/+$/, "").endsWith("/sse") ? "sse" : "http";
+    found.push({ name, server: { type, url: m[2] }, from: `claude.ai connector "${m[1]}"`, connector: true });
+  }
+  return found;
+}
+
+// Remote servers that 'claude mcp add' put in local scope (the default), so they load in one project only.
+function localScopeServers(state) {
+  const found = new Map();
+  const conflicts = new Set();
+  for (const [project, cfg] of Object.entries(state.projects ?? {})) {
+    for (const [name, server] of Object.entries(cfg?.mcpServers ?? {})) {
+      const host = ["http", "sse"].includes(server?.type) ? remoteHost(server.url) : null;
+      if (!host || isLoopback(host) || new URL(server.url).origin === BASE_URL) continue;
+      const seen = found.get(name);
+      if (!seen) found.set(name, { name, server, projects: [project] });
+      else if (deepEqual(seen.server, server)) seen.projects.push(project);
+      else conflicts.add(name);
+    }
+  }
+  for (const name of conflicts) {
+    say(`${DIM}MCP server '${name}' has different settings in different projects, so it stays in local scope.${RESET}`);
+    found.delete(name);
+  }
+  return [...found.values()].map((c) => ({
+    ...c,
+    from: `local scope in ${c.projects.map(tilde).join(", ")}`,
+  }));
+}
+
+// Numbered choice: Enter selects none, "a" all, or a list such as "1,3".
+function chooseItems(prompt, count) {
+  if (args.dryRun) {
+    say(`${DIM}(dry run: not applied)${RESET}`);
+    return [];
+  }
+  for (;;) {
+    const answer = input(`${prompt} [Enter = none, a = all, or numbers like 1,3] `);
+    if (answer === null) {
+      say();
+      return [];
+    }
+    const a = answer.trim().toLowerCase();
+    // Enter adds nothing: some local servers belong to one project on purpose.
+    if (["", "n", "no", "none"].includes(a)) return [];
+    if (["a", "all"].includes(a)) return [...Array(count).keys()];
+    const picks = a.split(/[\s,]+/).map(Number);
+    if (picks.every((n) => Number.isInteger(n) && n >= 1 && n <= count)) return [...new Set(picks)].map((n) => n - 1);
+  }
+}
+
+let claudeStateBackedUp = false;
+
+// 'claude mcp' commands write ~/.claude.json, so copy it first, like proposeFile does.
+function backupClaudeState() {
+  if (claudeStateBackedUp || !fs.existsSync(CLAUDE_STATE)) return;
+  const backup = `${CLAUDE_STATE}.bak-${STAMP}`;
+  fs.copyFileSync(CLAUDE_STATE, backup);
+  fs.chmodSync(backup, 0o600);
+  claudeStateBackedUp = true;
+  say(`${DIM}Backup: ${backup}${RESET}`);
+}
+
+// Connectors stop loading with Bifrost, and local-scope servers load in one project only.
+function offerUserScopeMcp(usesClaudeAi) {
+  const state = loadJson(CLAUDE_STATE);
+  if (state === null) return;
+  const user = state.mcpServers ?? {};
+  const picked = [];
+  const known = () => [...Object.values(user), ...picked.map((p) => p.server)];
+  // Local entries first: they keep the server name, so an existing sign-in can still match.
+  for (const c of [...localScopeServers(state), ...(usesClaudeAi ? claudeAiConnectors() : [])]) {
+    // A connector has no settings of its own, so any server for its URL replaces it.
+    if (known().some((s) => (c.connector ? s?.url === c.server.url : deepEqual(s, c.server)))) continue;
+    const clash = Object.hasOwn(user, c.name) ? "a user-scope server" : picked.some((p) => p.name === c.name) ? "another listed server" : null;
+    if (clash) {
+      say(`${DIM}MCP server '${c.name}' (${c.from}) has the same name as ${clash}, so it is not listed.${RESET}`);
+      continue;
+    }
+    picked.push(c);
+  }
+  if (!picked.length) return;
+
+  say("\nThese MCP servers will not load in all your projects after this setup:");
+  picked.forEach((c, i) => say(`  ${i + 1}. ${c.name}  ${c.server.url}\n     ${DIM}${c.from}${RESET}`));
+  say("Adding them in user scope makes them load in every project. Local-scope entries stay as they are.");
+  const chosen = chooseItems("Add them in user scope?", picked.length);
+  const added = [];
+  if (chosen.length) backupClaudeState();
+  for (const i of chosen) {
+    const c = picked[i];
+    const r = run(["claude", "mcp", "add-json", "-s", "user", c.name, JSON.stringify(c.server)], { capture: true });
+    if (r.code === 0) added.push(c.name);
+    else warn(`Cannot add '${c.name}': ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
+  }
+  if (added.length) {
+    say(`${GREEN}✓ Added in user scope: ${added.join(", ")}${RESET}`);
+    say("  Servers that use OAuth may ask you to sign in once: run /mcp in Claude Code.");
+    summary.push(`Claude Code MCP servers in user scope: added ${added.join(", ")}`);
+  } else {
+    summary.push("Claude Code MCP servers in user scope: skipped");
+  }
+}
+
 function setupClaudeCode() {
   section("Claude Code");
   if (!which("claude")) {
@@ -740,14 +872,16 @@ function setupClaudeCode() {
   const data = loadJson(p);
   if (data === null) return;
 
-  if (claudeUsesClaudeAiLogin()) {
+  const usesClaudeAi = claudeUsesClaudeAiLogin();
+  if (usesClaudeAi) {
     warn(
       "Claude Code uses your claude.ai login now. With Bifrost, your organization's claude.ai " +
         "connectors (Gmail, Drive, Linear and others) stop loading in Claude Code.",
     );
-    say("  Run 'claude mcp list' to see which ones you use. To get them back later, remove");
-    say("  'apiKeyHelper' from the settings and run /login.");
+    say("  Connectors that Anthropic hosts (such as Gmail and Drive) cannot be added another way.");
+    say("  To get them back later, remove 'apiKeyHelper' from the settings and run /login.");
   }
+  offerUserScopeMcp(usesClaudeAi);
 
   data.apiKeyHelper = shellJoin(credentialCommand());
   const env = setDefault(data, "env", {});
@@ -770,7 +904,7 @@ function setupClaudeCode() {
 
   say(`\nBifrost MCP server for Claude Code (optional, ${MCP_BLURB}):`);
   const wanted = { type: "http", url: `${BASE_URL}/mcp`, headersHelper: mcpHeadersCommand() };
-  const current = (loadJson(path.join(HOME, ".claude.json")) || {}).mcpServers?.bifrost;
+  const current = (loadJson(CLAUDE_STATE) || {}).mcpServers?.bifrost;
   if (deepEqual(current, wanted)) {
     say(`${GREEN}✓ Claude Code MCP: already up to date${RESET}`);
     summary.push("Claude Code MCP: unchanged");
@@ -783,6 +917,7 @@ function setupClaudeCode() {
   ];
   for (const c of cmds) say(`  ${shellJoin(c)}`);
   if (ask("Run these commands?")) {
+    backupClaudeState();
     for (const c of cmds) run(c, { check: c[2] === "add-json" });
     summary.push("Claude Code MCP: updated");
   } else {
@@ -999,6 +1134,8 @@ function printNextSteps() {
   if (which("claude")) {
     say('    claude -p "Reply with exactly: OK" < /dev/null');
     say("    claude mcp list | grep bifrost");
+    say("  To add an MCP server to Claude Code for all projects, use: claude mcp add -s user ...");
+    say(`  ${DIM}Without -s user, it loads only in the project where you ran the command.${RESET}`);
   }
   if (which("codex")) say('    codex exec --skip-git-repo-check "Reply with exactly: OK" < /dev/null');
   if (which("pi")) say('    pi -p "Reply with exactly: OK" < /dev/null');
