@@ -17,8 +17,6 @@ const USAGE = `Usage: bifrost-setup.mjs [--auth oauth|key] [--dry-run]
 
 const BASE_URL = "https://bifrost.n8n.cloud";
 const KEYCHAIN_SERVICE = "bifrost-vk";
-const ENV_VAR = "BIFROST_TOKEN";
-const LEGACY_ENV_VARS = ["BIFROST_VK"];
 const DEFAULT_CONTEXT = "n8n";
 const MARK_BEGIN = "# >>> bifrost-setup >>>";
 const MARK_END = "# <<< bifrost-setup <<<";
@@ -46,6 +44,11 @@ const OPENCODE_MODELS = {
   "anthropic/claude-opus-5-5": { name: "Claude Opus 5.5", limit: { context: 1000000, output: 128000 } },
 };
 const CODEX_MODEL = "gpt-6.1-sol";
+const OPENCODE_DIR = path.join(HOME, ".config/opencode");
+// OpenCode loads each folder in plugins/ by itself.
+const OPENCODE_PLUGIN_DIR = path.join(OPENCODE_DIR, "plugins/bifrost-auth");
+// The plugin replaces this value on each request. Without the plugin, a set BIFROST_TOKEN still works.
+const OPENCODE_KEY_FALLBACK = "{env:BIFROST_TOKEN}";
 const PI_DIR = path.join(HOME, ".pi/agent");
 const PI_MODEL = "openai/gpt-6.1-sol";
 const VIRTUAL_KEYS_URL = `${BASE_URL}/workspace/governance/virtual-keys`;
@@ -298,19 +301,52 @@ function proposeFile(name, p, newText) {
   return "applied";
 }
 
+// Removes comments and trailing commas outside strings, so JSONC files parse as JSON.
+function stripJsonc(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i + 2);
+      if (i < 0) break;
+      i++;
+    } else if (c === ",") {
+      let j = i + 1;
+      while (j < text.length) {
+        if (/\s/.test(text[j])) j++;
+        else if (text[j] === "/" && text[j + 1] === "/") while (j < text.length && text[j] !== "\n") j++;
+        else if (text[j] === "/" && text[j + 1] === "*") j = text.indexOf("*/", j + 2) < 0 ? text.length : text.indexOf("*/", j + 2) + 2;
+        else break;
+      }
+      if (text[j] !== "}" && text[j] !== "]") out += c;
+    } else out += c;
+  }
+  return out;
+}
+
+const parseJson = (p, text) => JSON.parse(p.endsWith(".jsonc") ? stripJsonc(text) : text);
+
 function loadJson(p) {
   if (!fs.existsSync(p)) return {};
   try {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
+    return parseJson(p, fs.readFileSync(p, "utf8"));
   } catch (e) {
-    warn(`${p} is not plain JSON (${e.message}). Edit it by hand.`);
+    warn(`${p} is not valid JSON (${e.message}). Edit it by hand.`);
     return null;
   }
 }
 
 function proposeJson(name, p, data) {
   // Skip formatting-only rewrites of files that already hold the wanted values.
-  if (fs.existsSync(p) && deepEqual(JSON.parse(fs.readFileSync(p, "utf8")), data)) {
+  if (fs.existsSync(p) && deepEqual(parseJson(p, fs.readFileSync(p, "utf8")), data)) {
     say(`${GREEN}✓ ${name}: already up to date${RESET}`);
     summary.push(`${name}: unchanged`);
     return "unchanged";
@@ -430,22 +466,6 @@ function setupAuth() {
 
 // ---------- targets ----------
 
-function setupShellEnv() {
-  say(`OpenCode can read the credential only from an environment variable, so ~/.zprofile exports $${ENV_VAR}.`);
-  say(`${DIM}~/.zprofile runs in every login shell, which is how Conductor captures the environment.${RESET}`);
-  if (args.auth === "oauth")
-    say(`${DIM}In SSO mode this asks the gateway for a token, which adds about 1s to each new shell.${RESET}`);
-  const p = path.join(HOME, ".zprofile");
-  const block = `${MARK_BEGIN}\nexport ${ENV_VAR}="$(${shellJoin(credentialCommand())} 2>/dev/null)"\n${MARK_END}\n`;
-  let text = readText(p).replace(
-    new RegExp(`^${escapeRegex(MARK_BEGIN)}\\n[\\s\\S]*?^${escapeRegex(MARK_END)}\\n?`, "gm"),
-    "",
-  );
-  for (const v of [ENV_VAR, ...LEGACY_ENV_VARS]) text = text.replace(new RegExp(`^\\s*export ${v}=.*\\n?`, "gm"), "");
-  text = (text.trim() ? `${text.replace(/\n+$/, "")}\n\n` : "") + block;
-  proposeFile("~/.zprofile", p, text);
-}
-
 let liveModelsCache;
 
 // Models the caller may use on Bifrost, and the subset fit for coding agents with names and limits.
@@ -488,21 +508,170 @@ async function fetchLiveModels() {
   return Object.keys(usable).length ? { available, usable } : null;
 }
 
+// Earlier versions of this script exported BIFROST_TOKEN in ~/.zprofile. No tool reads it now.
+function removeOwnShellBlock() {
+  const p = path.join(HOME, ".zprofile");
+  const before = readText(p);
+  const text = before.replace(
+    new RegExp(`\\n*^${escapeRegex(MARK_BEGIN)}\\n[\\s\\S]*?^${escapeRegex(MARK_END)}\\n?`, "gm"),
+    "\n",
+  );
+  if (text === before) return;
+  say("An earlier version of this script exported BIFROST_TOKEN in ~/.zprofile. No tool needs it now. Remove the block:");
+  proposeFile("~/.zprofile", p, text.trim() ? `${text.replace(/\n+$/, "")}\n` : "");
+}
+
+function opencodePluginSource() {
+  const header = args.auth === "key" ? ["x-bf-vk", ""] : ["authorization", "Bearer "];
+  return `// Generated by bifrost-setup.mjs. Do not edit: the script writes this file again.
+// Gives OpenCode a current Bifrost credential for each model request and MCP connection.
+import { execFile } from "node:child_process";
+
+const GATEWAY = ${JSON.stringify(BASE_URL)};
+const COMMAND = ${JSON.stringify(credentialCommand())};
+const MCP_HEADER = ${JSON.stringify(header)};
+const REFRESH_MS = ${HELPER_TTL_MS / 3};
+const RETRY_MS = 30000;
+const CHECK_MS = 60000;
+
+let cached = { value: "", at: 0, failedAt: 0 };
+let pending;
+
+function fetchCredential() {
+  return new Promise((resolve) => {
+    execFile(COMMAND[0], COMMAND.slice(1), { encoding: "utf8", timeout: 15000 }, (error, stdout) => {
+      const value = error ? "" : String(stdout).trim();
+      if (value) cached = { value, at: Date.now(), failedAt: 0 };
+      else {
+        cached.failedAt = Date.now();
+        console.error(\`bifrost-auth: cannot get a Bifrost credential: \${error?.message ?? "empty output"}\`);
+      }
+      resolve(cached.value);
+    });
+  });
+}
+
+// Runs the command without blocking OpenCode, at most once at a time, and waits after a failure.
+function credential() {
+  const now = Date.now();
+  if (cached.value && now - cached.at < REFRESH_MS) return Promise.resolve(cached.value);
+  if (cached.failedAt && now - cached.failedAt < RETRY_MS) return Promise.resolve(cached.value);
+  pending ??= fetchCredential().finally(() => {
+    pending = undefined;
+  });
+  return pending;
+}
+
+function isGateway(url) {
+  try {
+    return new URL(url).origin === GATEWAY;
+  } catch {
+    return false;
+  }
+}
+
+export default {
+  id: "bifrost-auth",
+  async setup(ctx) {
+    await credential();
+    await ctx.session.hook("http.request", async (event) => {
+      if (!isGateway(event.request?.url)) return;
+      const value = await credential();
+      if (!value) return;
+      const headers = new Headers(event.request.headers);
+      headers.set("authorization", \`Bearer \${value}\`);
+      event.request = new Request(event.request, { headers });
+    });
+    let applied = "";
+    let hasGateway = false;
+    // Uses the cached credential: the check below keeps it current.
+    await ctx.mcp.transform((draft) => {
+      const servers = draft.list().filter(([, server]) => isGateway(server?.url));
+      hasGateway = servers.length > 0;
+      if (!hasGateway || !cached.value) return;
+      for (const [name, server] of servers)
+        draft.set(name, { ...server, headers: { ...server.headers, [MCP_HEADER[0]]: MCP_HEADER[1] + cached.value } });
+      applied = cached.value;
+    });
+    // MCP headers are fixed for a connection, so reconnect when the credential changes or first becomes available.
+    const timer = setInterval(async () => {
+      if (!hasGateway) return;
+      const value = await credential();
+      if (value && value !== applied) Promise.resolve(ctx.mcp.reload()).catch(() => {});
+    }, CHECK_MS);
+    timer.unref?.();
+  },
+};
+`;
+}
+
+// The plugin uses an OpenCode API without documentation, so check that OpenCode reaches Bifrost through it.
+function checkOpencode(data) {
+  const model = [data.small_model, data.model].find((m) => typeof m === "string" && m.startsWith("bifrost/"));
+  if (!model) return;
+  say(`\nChecking that OpenCode reaches Bifrost through the plugin (one short request to ${model})...`);
+  const env = { ...process.env };
+  delete env.BIFROST_TOKEN;
+  delete env.BIFROST_VK;
+  const r = spawnSync("opencode", ["run", "--standalone", "-m", model, "Reply with exactly: OK"], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], cwd: os.tmpdir(), env, timeout: 150000,
+  });
+  if (r.status === 0 && /\bOK\b/.test(r.stdout ?? "")) {
+    say(`${GREEN}✓ OpenCode works with Bifrost${RESET}`);
+    return;
+  }
+  const lines = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.trim());
+  const reason = r.error ? r.error.message : lines.filter((l) => l && !l.startsWith("timestamp=")).pop() ?? `exit code ${r.status}`;
+  warn(`OpenCode did not reach Bifrost: ${reason}`);
+  summary.push(`OpenCode: NOT working (${reason.slice(0, 100)})`);
+}
+
+// The OpenCode background service starts with the env from service.json, which can hold an old token in plain text.
+function cleanOpencodeService() {
+  const p = path.join(OPENCODE_DIR, "service.json");
+  const data = loadJson(p);
+  const env = data?.env && typeof data.env === "object" ? data.env : {};
+  const keys = Object.keys(env).filter((k) => /^BIFROST_/.test(k) || /(?:sk|ck)-bf-/.test(String(env[k])));
+  if (!keys.length) return;
+  warn(`${p} gives the OpenCode service these variables: ${keys.join(", ")}. They can hold an old Bifrost token in plain text.`);
+  // No diff: the file also holds the service password.
+  if (!ask(`Remove ${keys.join(", ")} from service.json?`)) {
+    summary.push("OpenCode service: kept old Bifrost variables in service.json");
+    return;
+  }
+  for (const k of keys) delete env[k];
+  if (!Object.keys(env).length) delete data.env;
+  fs.copyFileSync(p, `${p}.bak-${STAMP}`);
+  fs.writeFileSync(p, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  warn(`Backup ${p}.bak-${STAMP} contains the old values. Delete it after you verify the setup.`);
+  summary.push("OpenCode service: removed old Bifrost variables");
+}
+
 async function setupOpencode() {
   section("OpenCode");
   if (!which("opencode")) {
     say(`${DIM}Not installed, skipped.${RESET}`);
     return;
   }
-  const p = path.join(HOME, ".config/opencode/opencode.json");
-  const jsonc = p.replace(/\.json$/, ".jsonc");
-  if (!fs.existsSync(p) && fs.existsSync(jsonc)) {
-    warn(`Found ${jsonc}. JSONC is not supported. Edit it by hand.`);
+  const json = path.join(OPENCODE_DIR, "opencode.json");
+  const jsonc = path.join(OPENCODE_DIR, "opencode.jsonc");
+  const p = !fs.existsSync(json) && fs.existsSync(jsonc) ? jsonc : json;
+  let data = loadJson(p);
+  if (data === null) {
+    summary.push(`OpenCode: NOT set up (${p} cannot be read)`);
     return;
   }
-  let data = loadJson(p);
-  if (data === null) return;
-  setupShellEnv();
+  if (p === jsonc) warn(`${p} is a JSONC file. A change rewrites it as plain JSON, so its comments are lost (a backup keeps them).`);
+
+  say("A small OpenCode plugin gets a current Bifrost credential for each request, so OpenCode needs no environment variable:");
+  const pluginResult = proposeFile("OpenCode plugin", path.join(OPENCODE_PLUGIN_DIR, "server.js"), opencodePluginSource());
+  proposeFile(
+    "OpenCode plugin package",
+    path.join(OPENCODE_PLUGIN_DIR, "package.json"),
+    `${JSON.stringify({ name: "bifrost-auth", private: true, type: "module" }, null, 2)}\n`,
+  );
+  if (pluginResult === "skipped") summary.push("OpenCode: NOT able to authenticate without the plugin");
+  cleanOpencodeService();
   say();
   setDefault(data, "$schema", "https://opencode.ai/config.json");
   const provider = setDefault(setDefault(data, "provider", {}), "bifrost", {});
@@ -511,9 +680,9 @@ async function setupOpencode() {
   setDefault(provider, "name", "Bifrost");
   const options = setDefault(provider, "options", {});
   options.baseURL = `${BASE_URL}/openai/v1`;
-  options.apiKey = `{env:${ENV_VAR}}`;
+  options.apiKey = OPENCODE_KEY_FALLBACK;
   if (options.headers && "x-bf-vk" in options.headers) {
-    // The key now goes in apiKey; a literal header value may hold a plaintext key.
+    // The plugin sets the credential; a literal header value may hold a plaintext key.
     delete options.headers["x-bf-vk"];
     if (!Object.keys(options.headers).length) delete options.headers;
   }
@@ -538,15 +707,19 @@ async function setupOpencode() {
     const first = Object.keys(models)[0];
     data[key] = fallback.slice(8) in models || !first ? fallback : `bifrost/${first}`;
   }
-  proposeJson("OpenCode", p, data);
+  const configResult = proposeJson("OpenCode", p, data);
 
   say(`\nBifrost MCP server for OpenCode (optional, ${MCP_BLURB}):`);
   data = loadJson(p);
   if (data === null) return;
-  const header =
-    args.auth === "key" ? { "x-bf-vk": `{env:${ENV_VAR}}` } : { Authorization: `Bearer {env:${ENV_VAR}}` };
-  setDefault(data, "mcp", {}).bifrost = { type: "remote", url: `${BASE_URL}/mcp`, headers: header };
+  // The plugin adds the credential header when OpenCode connects.
+  // The plugin replaces this header on each connection. Without the plugin, a set BIFROST_TOKEN still works.
+  const fallback = args.auth === "key" ? { "x-bf-vk": "{env:BIFROST_TOKEN}" } : { authorization: "Bearer {env:BIFROST_TOKEN}" };
+  setDefault(data, "mcp", {}).bifrost = { type: "remote", url: `${BASE_URL}/mcp`, headers: fallback };
   proposeJson("OpenCode MCP", p, data);
+
+  if (!args.dryRun && ["applied", "unchanged"].includes(pluginResult) && ["applied", "unchanged"].includes(configResult))
+    checkOpencode(data);
 }
 
 function claudeUsesClaudeAiLogin() {
@@ -802,7 +975,8 @@ function scanForPlaintextKeys() {
   section("Plaintext key check");
   const candidates = [
     ".zprofile", ".zshrc", ".claude.json", ".claude/settings.json",
-    ".config/opencode/opencode.json", ".codex/config.toml", ".bifrost/config.json",
+    ".config/opencode/opencode.json", ".config/opencode/opencode.jsonc", ".config/opencode/service.json",
+    ".codex/config.toml", ".bifrost/config.json",
     ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/mcp.json", ".cursor/mcp.json",
   ].map((f) => path.join(HOME, f));
   const hits = candidates.filter((p) => fs.existsSync(p) && SECRET.test(fs.readFileSync(p, "latin1")));
@@ -812,14 +986,13 @@ function scanForPlaintextKeys() {
 
 function printNextSteps() {
   section("Summary");
-  for (const line of summary) say(`  ${line}`);
+  for (const line of summary) say(/NOT /.test(line) ? `  ${RED}✗ ${line}${RESET}` : `  ${line}`);
   section("Next steps");
   const opencode = which("opencode");
   if (opencode) {
-    say(`  OpenCode reads $${ENV_VAR}, so first:`);
-    say("    - open a new terminal, so ~/.zprofile runs");
-    say("    - run: opencode service restart   (the service keeps its old environment)");
-    say("    - quit and reopen Conductor, so it captures the new environment");
+    say("  OpenCode loads the plugin when it starts:");
+    say("    - run: opencode service restart");
+    say("    - quit and reopen Conductor");
   }
   if (opencode || which("pi")) say("  Run this script again to get models that Bifrost adds later (OpenCode and Pi).");
   say("  Verify:");
@@ -830,10 +1003,6 @@ function printNextSteps() {
   if (which("codex")) say('    codex exec --skip-git-repo-check "Reply with exactly: OK" < /dev/null');
   if (which("pi")) say('    pi -p "Reply with exactly: OK" < /dev/null');
   if (opencode) say('    opencode run "Reply with exactly: OK"');
-  if (args.auth === "oauth" && opencode) {
-    say("  Claude Code, Codex, and Pi refresh the SSO token by themselves. OpenCode reads it once at start:");
-    say("  if it reports an auth error, open a new terminal and run 'opencode service restart'.");
-  }
 }
 
 async function main() {
@@ -869,6 +1038,7 @@ async function main() {
   say("Each change shows a diff and asks before it writes (Enter = yes). Changed files get a .bak copy.");
 
   setupAuth();
+  removeOwnShellBlock();
   await setupOpencode();
   await setupPi();
   setupClaudeCode();

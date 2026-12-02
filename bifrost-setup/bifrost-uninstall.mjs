@@ -27,12 +27,16 @@ const KEYCHAIN_SERVICES = ["bifrost-cli", "bifrost-vk"];
 const KEYCHAIN = process.env.BIFROST_UNINSTALL_KEYCHAIN;
 const BIFROST_DIR = path.join(HOME, ".bifrost");
 const BIFROST_BIN = path.join(BIFROST_DIR, "bin/bifrost");
-const SHELL_FILES = [".zprofile", ".zshrc", ".zshenv", ".zlogin", ".bash_profile", ".bashrc", ".profile"];
+const SHELL_FILES = [".zprofile", ".zshrc", ".zshenv", ".zlogin", ".bash_profile", ".bashrc", ".profile", ".config/fish/config.fish"];
+const FISH_CONF_D = path.join(HOME, ".config/fish/conf.d");
 const CLAUDE_SETTINGS = path.join(HOME, ".claude/settings.json");
 const CLAUDE_STATE = path.join(HOME, ".claude.json");
 const CODEX_CONFIG = path.join(HOME, ".codex/config.toml");
 const CODEX_AUTH = path.join(HOME, ".codex/auth.json");
 const OPENCODE_CONFIG = path.join(HOME, ".config/opencode/opencode.json");
+const OPENCODE_JSONC = path.join(HOME, ".config/opencode/opencode.jsonc");
+const OPENCODE_SERVICE = path.join(HOME, ".config/opencode/service.json");
+const OPENCODE_PLUGIN_DIR = path.join(HOME, ".config/opencode/plugins/bifrost-auth");
 const PI_DIR = path.join(HOME, ".pi/agent");
 const CURSOR_MCP = path.join(HOME, ".cursor/mcp.json");
 const GATEWAY_ONLY_MODEL = /^(openai|openrouter|vertex|gemini|azure|bedrock|mistral|groq|xai)\//;
@@ -81,11 +85,42 @@ function which(cmd) {
 
 const readText = (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null);
 
+// Removes comments and trailing commas outside strings, so JSONC files parse as JSON.
+function stripJsonc(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i + 2);
+      if (i < 0) break;
+      i++;
+    } else if (c === ",") {
+      let j = i + 1;
+      while (j < text.length) {
+        if (/\s/.test(text[j])) j++;
+        else if (text[j] === "/" && text[j + 1] === "/") while (j < text.length && text[j] !== "\n") j++;
+        else if (text[j] === "/" && text[j + 1] === "*") j = text.indexOf("*/", j + 2) < 0 ? text.length : text.indexOf("*/", j + 2) + 2;
+        else break;
+      }
+      if (text[j] !== "}" && text[j] !== "]") out += c;
+    } else out += c;
+  }
+  return out;
+}
+
 function readJson(p) {
   const text = readText(p);
   if (text === null) return null;
   try {
-    return JSON.parse(text);
+    return JSON.parse(p.endsWith(".jsonc") ? stripJsonc(text) : text);
   } catch (e) {
     warn(`${tilde(p)} is not plain JSON (${e.message}). Clean it by hand.`);
     return null;
@@ -151,6 +186,8 @@ function cleanShell(text) {
     if (line.trim() === MARK_END) inBlock = false;
     if (new RegExp(`^\\s*(export\\s+)?(${ENV_VARS.join("|")})=`).test(line)) remove.add(i);
     if (/^\s*export\s+PATH=.*\.bifrost\/bin/.test(line)) remove.add(i);
+    if (new RegExp(`^\\s*set\\s+(-\\S+\\s+)*(${ENV_VARS.join("|")})\\b`).test(line)) remove.add(i);
+    if (/^\s*(fish_add_path|set\s+(-\S+\s+)*PATH)\b.*\.bifrost\/bin/.test(line)) remove.add(i);
   });
   return dropLines(text, remove);
 }
@@ -333,7 +370,10 @@ function plan() {
   const files = [];
   const add = (p, after, details) => files.push({ path: p, before: readText(p), after, details });
 
-  for (const f of SHELL_FILES) {
+  const fishConf = fs.existsSync(FISH_CONF_D)
+    ? fs.readdirSync(FISH_CONF_D).filter((f) => f.endsWith(".fish")).sort().map((f) => path.join(".config/fish/conf.d", f))
+    : [];
+  for (const f of [...SHELL_FILES, ...fishConf]) {
     const p = path.join(HOME, f);
     const before = readText(p);
     if (before === null) continue;
@@ -369,15 +409,23 @@ function plan() {
       add(CODEX_AUTH, Object.keys(codexAuth).length ? `${JSON.stringify(codexAuth, null, 2)}\n` : null, keys.map((k) => `- ${k}`));
   }
 
-  const opencode = readJson(OPENCODE_CONFIG);
-  if (opencode) {
+  for (const p of [OPENCODE_CONFIG, OPENCODE_JSONC]) {
+    const opencode = readJson(p);
+    if (!opencode) continue;
     const removed = cleanOpencode(opencode);
-    if (removed.length) add(OPENCODE_CONFIG, `${JSON.stringify(opencode, null, 2)}\n`, removed.map((r) => `- ${r}`));
+    if (p === OPENCODE_JSONC && removed.length) removed.push("(comments in this file are lost; the backup keeps them)");
+    if (removed.length) add(p, `${JSON.stringify(opencode, null, 2)}\n`, removed.map((r) => (r.startsWith("(") ? r : `- ${r}`)));
+  }
+  const service = readJson(OPENCODE_SERVICE);
+  if (service?.env && typeof service.env === "object") {
+    const keys = Object.keys(service.env).filter((k) => /^BIFROST_/.test(k) || TOKEN.test(String(service.env[k])));
+    for (const k of keys) delete service.env[k];
+    if (keys.length && !Object.keys(service.env).length) delete service.env;
+    // Only key names in the plan: the file also holds the service password.
+    if (keys.length) add(OPENCODE_SERVICE, `${JSON.stringify(service, null, 2)}\n`, keys.map((k) => `- env.${k}`));
   }
   for (const [p, text, details] of cleanPi()) add(p, text, details);
 
-  const jsonc = OPENCODE_CONFIG.replace(/\.json$/, ".jsonc");
-  if (MENTION.test(readText(jsonc) ?? "")) warn(`${tilde(jsonc)} mentions Bifrost. The script cannot edit JSONC. Clean it by hand.`);
 
   const mcp = claudeMcpEntries(readJson(CLAUDE_STATE));
 
@@ -391,6 +439,8 @@ function plan() {
 
   const dirs = [];
   if (fs.existsSync(BIFROST_DIR)) dirs.push(BIFROST_DIR);
+  if ((readText(path.join(OPENCODE_PLUGIN_DIR, "server.js")) ?? "").startsWith("// Generated by bifrost-setup.mjs"))
+    dirs.push(OPENCODE_PLUGIN_DIR);
   const npx = path.join(HOME, ".npm/_npx");
   for (const d of fs.existsSync(npx) ? fs.readdirSync(npx).sort() : []) {
     const pkg = readText(path.join(npx, d, "package.json")) ?? "";
@@ -401,7 +451,7 @@ function plan() {
 
   const oldBackups = [];
   const piFiles = ["models.json", "settings.json", "auth.json", "mcp.json"].map((f) => path.join(PI_DIR, f));
-  for (const p of [...SHELL_FILES.map((f) => path.join(HOME, f)), CLAUDE_SETTINGS, CODEX_CONFIG, OPENCODE_CONFIG, ...piFiles]) {
+  for (const p of [...SHELL_FILES.map((f) => path.join(HOME, f)), CLAUDE_SETTINGS, CODEX_CONFIG, OPENCODE_CONFIG, OPENCODE_JSONC, OPENCODE_SERVICE, ...piFiles]) {
     const dir = path.dirname(p);
     if (!fs.existsSync(dir)) continue;
     for (const f of fs.readdirSync(dir).sort())
@@ -498,6 +548,7 @@ function apply(p, args) {
   for (const f of p.files) backup(f.path);
   if (p.mcp.length) backup(CLAUDE_STATE);
   if (fs.existsSync(BIFROST_DIR)) backup(BIFROST_DIR);
+  if (p.dirs.includes(OPENCODE_PLUGIN_DIR)) backup(OPENCODE_PLUGIN_DIR);
 
   // Sign out first: it needs the CLI binary and its keychain items.
   for (const c of p.logout)
