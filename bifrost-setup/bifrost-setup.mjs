@@ -32,7 +32,10 @@ const BIFROST_CLI_LATEST_URL = "https://downloads.getmaxim.ai/bifrost-cli/latest
 const CLAUDE_DESKTOP_GUIDE =
   "https://app.notion.com/p/n8n/bifrost-setup-a2e5b6e0c94f83adacc60110fc010174#3fb5b6e0c94f807e8e9bc51a9cced360";
 const MODELS_DEV_URL = "https://models.dev/api.json";
-const OPENCODE_UPSTREAMS = ["openai", "anthropic"];
+// Bifrost provider prefix -> models.dev catalog with names and limits. Direct provider routes only.
+const MODEL_CATALOGS = { openai: "openai", anthropic: "anthropic", vertex: "google-vertex" };
+// Vertex also lists partner models (Claude, Mistral) that need separate enablement; Claude has its own route.
+const MODEL_NAME_FILTER = { vertex: /^gemini-/ };
 
 const OPENCODE_MODEL = "bifrost/openai/gpt-6.1-sol";
 const OPENCODE_SMALL_MODEL = "bifrost/openai/gpt-5.4-mini";
@@ -487,13 +490,17 @@ async function fetchLiveModels() {
     const slash = modelId.indexOf("/");
     const upstream = slash < 0 ? modelId : modelId.slice(0, slash);
     const name = slash < 0 ? "" : modelId.slice(slash + 1);
-    const info = OPENCODE_UPSTREAMS.includes(upstream) ? catalog[upstream]?.models?.[name] : null;
+    const known = Object.hasOwn(MODEL_CATALOGS, upstream) && (MODEL_NAME_FILTER[upstream]?.test(name) ?? true);
+    const info = known ? catalog[MODEL_CATALOGS[upstream]]?.models?.[name] : null;
+    const output = info?.modalities?.output ?? ["text"];
     // Dated snapshots duplicate their alias.
     if (
       !info ||
       !info.tool_call ||
       info.status === "deprecated" ||
-      !(info.modalities?.output ?? ["text"]).includes("text") ||
+      !output.includes("text") ||
+      // Image models reject tool calls on Vertex, even when the catalog says otherwise.
+      output.includes("image") ||
       /-\d{4}-?\d{2}-?\d{2}$/.test(name)
     )
       continue;
