@@ -95,12 +95,12 @@ With Bifrost, MCP servers can seem to disappear from Claude Code for two reasons
 
 Before the script changes the Claude Code settings, it lists these MCP servers:
 
-- Remote servers in local scope in `~/.claude.json`. It does not list `localhost` servers, stdio servers, or servers that have different settings in different projects.
+- Remote servers in local scope in `~/.claude.json`. It does not list loopback servers (`localhost`, `127.x.x.x`), stdio servers, or servers that have different settings in different projects.
 - Connected claude.ai connectors, if Claude Code uses your claude.ai login. It does not list connectors that Anthropic hosts.
 
-It does not list a server if a user-scope server already has the same URL or name. You choose which of the listed servers to add in user scope with `claude mcp add-json -s user`: type `a` for all, or their numbers, such as `1,3`. Enter adds none, because some local servers belong to one project on purpose. The script does not change the local-scope entries.
+It does not list a server if a user-scope server has the same name or the same settings, or, for a connector, the same URL. A connector whose URL ends in `/sse` is added with the SSE transport. You choose which of the listed servers to add in user scope with `claude mcp add-json -s user`: type `a` for all, or their numbers, such as `1,3`. Enter adds none, because some local servers belong to one project on purpose. The script does not change the local-scope entries. Before it adds a server, it copies `~/.claude.json` to a `.bak` file.
 
-A server that moves from local scope keeps its sign-in. A server for a connector is new, so it can ask you to sign in once: run `/mcp` in Claude Code.
+A server that is copied from local scope to user scope keeps its sign-in. A server for a connector is new, so it can ask you to sign in once: run `/mcp` in Claude Code.
 
 To add an MCP server for all projects yourself, use `claude mcp add -s user ...`.
 

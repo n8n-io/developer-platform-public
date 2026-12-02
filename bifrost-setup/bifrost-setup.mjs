@@ -731,6 +731,8 @@ function claudeUsesClaudeAiLogin() {
   }
 }
 
+const tilde = (p) => (p === HOME || p.startsWith(`${HOME}/`) ? `~${p.slice(HOME.length)}` : p);
+
 function remoteHost(url) {
   try {
     const u = new URL(url);
@@ -740,7 +742,7 @@ function remoteHost(url) {
   }
 }
 
-const isLoopback = (host) => ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"].includes(host);
+const isLoopback = (host) => ["localhost", "[::1]", "0.0.0.0"].includes(host) || /^127(\.\d{1,3}){3}$/.test(host);
 // Anthropic-hosted connectors work only through the claude.ai login.
 const isAnthropicHosted = (host) => /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(host);
 
@@ -755,7 +757,9 @@ function claudeAiConnectors() {
     const host = remoteHost(m[2]);
     if (!host || isAnthropicHosted(host)) continue;
     const name = m[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "connector";
-    found.push({ name, server: { type: "http", url: m[2] }, from: `claude.ai connector "${m[1]}"` });
+    // An http server does not fall back to SSE.
+    const type = new URL(m[2]).pathname.replace(/\/+$/, "").endsWith("/sse") ? "sse" : "http";
+    found.push({ name, server: { type, url: m[2] }, from: `claude.ai connector "${m[1]}"`, connector: true });
   }
   return found;
 }
@@ -780,7 +784,7 @@ function localScopeServers(state) {
   }
   return [...found.values()].map((c) => ({
     ...c,
-    from: `local scope in ${c.projects.map((p) => p.replace(HOME, "~")).join(", ")}`,
+    from: `local scope in ${c.projects.map(tilde).join(", ")}`,
   }));
 }
 
@@ -805,24 +809,35 @@ function chooseItems(prompt, count) {
   }
 }
 
+let claudeStateBackedUp = false;
+
+// 'claude mcp' commands write ~/.claude.json, so copy it first, like proposeFile does.
+function backupClaudeState() {
+  if (claudeStateBackedUp || !fs.existsSync(CLAUDE_STATE)) return;
+  const backup = `${CLAUDE_STATE}.bak-${STAMP}`;
+  fs.copyFileSync(CLAUDE_STATE, backup);
+  fs.chmodSync(backup, 0o600);
+  claudeStateBackedUp = true;
+  say(`${DIM}Backup: ${backup}${RESET}`);
+}
+
 // Connectors stop loading with Bifrost, and local-scope servers load in one project only.
 function offerUserScopeMcp(usesClaudeAi) {
   const state = loadJson(CLAUDE_STATE);
   if (state === null) return;
   const user = state.mcpServers ?? {};
-  const userUrls = new Set(Object.values(user).map((s) => s?.url));
   const picked = [];
-  const urls = new Set();
+  const known = () => [...Object.values(user), ...picked.map((p) => p.server)];
   // Local entries first: they keep the server name, so an existing sign-in can still match.
   for (const c of [...localScopeServers(state), ...(usesClaudeAi ? claudeAiConnectors() : [])]) {
-    if (userUrls.has(c.server.url) || urls.has(c.server.url)) continue;
-    if (Object.hasOwn(user, c.name)) {
-      say(`${DIM}MCP server '${c.name}' (${c.from}) has the same name as a different user-scope server, so it stays as it is.${RESET}`);
+    // A connector has no settings of its own, so any server for its URL replaces it.
+    if (known().some((s) => (c.connector ? s?.url === c.server.url : deepEqual(s, c.server)))) continue;
+    const clash = Object.hasOwn(user, c.name) ? "a user-scope server" : picked.some((p) => p.name === c.name) ? "another listed server" : null;
+    if (clash) {
+      say(`${DIM}MCP server '${c.name}' (${c.from}) has the same name as ${clash}, so it is not listed.${RESET}`);
       continue;
     }
-    if (picked.some((p) => p.name === c.name)) continue;
     picked.push(c);
-    urls.add(c.server.url);
   }
   if (!picked.length) return;
 
@@ -831,6 +846,7 @@ function offerUserScopeMcp(usesClaudeAi) {
   say("Adding them in user scope makes them load in every project. Local-scope entries stay as they are.");
   const chosen = chooseItems("Add them in user scope?", picked.length);
   const added = [];
+  if (chosen.length) backupClaudeState();
   for (const i of chosen) {
     const c = picked[i];
     const r = run(["claude", "mcp", "add-json", "-s", "user", c.name, JSON.stringify(c.server)], { capture: true });
@@ -901,6 +917,7 @@ function setupClaudeCode() {
   ];
   for (const c of cmds) say(`  ${shellJoin(c)}`);
   if (ask("Run these commands?")) {
+    backupClaudeState();
     for (const c of cmds) run(c, { check: c[2] === "add-json" });
     summary.push("Claude Code MCP: updated");
   } else {
