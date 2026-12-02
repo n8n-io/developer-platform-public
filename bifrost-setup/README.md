@@ -50,7 +50,7 @@ No configuration file contains the token or the key. The files contain only the 
 | Tool | Change | Optional Bifrost MCP server |
 | --- | --- | --- |
 | OpenCode | Adds a `bifrost` provider with the models that Bifrost makes available to you. Sets `model` and `small_model` if they are missing. Adds the plugin `~/.config/opencode/plugins/bifrost-auth`, which gets a current credential for each request, so OpenCode needs no environment variable and works with every shell. The plugin uses an OpenCode API that has no documentation, so after the setup the script sends one short request through OpenCode and reports if it fails. If a future OpenCode version does not load the plugin, a set `BIFROST_TOKEN` still works as a fallback. Removes old Bifrost variables from `~/.config/opencode/service.json`. Also edits `opencode.jsonc`, but its comments are lost (the backup keeps them). | `mcp.bifrost`; the plugin adds the credential |
-| Claude Code | Sets `apiKeyHelper` and `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`. Does not set a model. | User-scope server with a `headersHelper` |
+| Claude Code | Sets `apiKeyHelper` and `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`. Does not set a model. Offers to add your MCP servers in user scope, so they load in all projects (see [Claude Code MCP servers](#claude-code-mcp-servers)). | User-scope server with a `headersHelper` |
 | Pi | Adds a `bifrost` provider to `~/.pi/agent/models.json` with the models that Bifrost makes available to you. Its `apiKey` is a `!command`, so Pi gets a current token for each request. Sets `defaultProvider` and `defaultModel` in `settings.json` if they do not point to an available Bifrost model. Removes a Bifrost key that `bifrost configure` stored in plain text in `auth.json`, because that key has priority. | `mcpServers.bifrost` in `~/.pi/agent/mcp.json` |
 | Codex | Adds a `bifrost` provider to `~/.codex/config.toml` with an auth command, so Codex gets a new token when the old token expires. | `[mcp_servers.bifrost]` with `http_headers_helper` |
 | Cursor | No change. Cursor keeps its model settings in the app. The script shows the manual steps. | None |
@@ -86,9 +86,27 @@ The base URL applies to all OpenAI models in Cursor. Keep the key only in Cursor
 
 No tool needs an environment variable, so the setup works the same in zsh, bash, and fish. If an earlier version of the script added a `BIFROST_TOKEN` block to `~/.zprofile`, the script offers to remove that block. It does not change other shell lines.
 
+## Claude Code MCP servers
+
+With Bifrost, MCP servers can seem to disappear from Claude Code for two reasons:
+
+- The claude.ai connectors (for example Linear and Notion) stop loading, because Claude Code loads them only with a claude.ai login.
+- `claude mcp add` saves a server in **local** scope by default. A local server loads only in the project where you ran the command. Conductor workspaces of the same repository share it, but other repositories and folders do not get it.
+
+Before the script changes the Claude Code settings, it lists these MCP servers:
+
+- Remote servers in local scope in `~/.claude.json`. It does not list `localhost` servers, stdio servers, or servers that have different settings in different projects.
+- Connected claude.ai connectors, if Claude Code uses your claude.ai login. It does not list connectors that Anthropic hosts.
+
+It does not list a server if a user-scope server already has the same URL or name. You choose which of the listed servers to add in user scope with `claude mcp add-json -s user`: type `a` for all, or their numbers, such as `1,3`. Enter adds none, because some local servers belong to one project on purpose. The script does not change the local-scope entries.
+
+A server that moves from local scope keeps its sign-in. A server for a connector is new, so it can ask you to sign in once: run `/mcp` in Claude Code.
+
+To add an MCP server for all projects yourself, use `claude mcp add -s user ...`.
+
 ## Known limits
 
-- When Claude Code uses Bifrost, the claude.ai connectors of your organization do not load in Claude Code. To get them back, remove `apiKeyHelper` from `~/.claude/settings.json` and run `/login`.
+- When Claude Code uses Bifrost, the claude.ai connectors of your organization do not load in Claude Code. The script can add most of them as MCP servers (see below). Connectors that Anthropic hosts, such as Gmail and Google Drive, have no replacement. To get them back, remove `apiKeyHelper` from `~/.claude/settings.json` and run `/login`.
 - The OpenCode plugin gets a new token every 5 minutes without blocking OpenCode. After a failure, it waits 30 seconds before it tries again. It reconnects the Bifrost MCP server when the token changes, or when a token becomes available after a failure. If OpenCode shows an authentication error, run `opencode service restart`.
 - The first call to an MCP tool can return a sign-in link for the n8n instance. Open the link, sign in, and try again.
 
