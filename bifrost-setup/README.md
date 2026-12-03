@@ -47,6 +47,8 @@ No configuration file contains the token or the key. The files contain only the 
 
 ## Changes
 
+OpenCode and Pi get the current models with tool support from the direct provider routes: OpenAI, Anthropic, and Gemini on Vertex AI. The script does not add OpenRouter models or Vertex partner models, but you can add them by hand.
+
 | Tool | Change | Optional Bifrost MCP server |
 | --- | --- | --- |
 | OpenCode | Adds a `bifrost` provider with the models that Bifrost makes available to you. Sets `model` and `small_model` if they are missing. Adds the plugin `~/.config/opencode/plugins/bifrost-auth`, which gets a current credential for each request, so OpenCode needs no environment variable and works with every shell. The plugin uses an OpenCode API that has no documentation, so after the setup the script sends one short request through OpenCode and reports if it fails. If a future OpenCode version does not load the plugin, a set `BIFROST_TOKEN` still works as a fallback. Removes old Bifrost variables from `~/.config/opencode/service.json`. Also edits `opencode.jsonc`, but its comments are lost (the backup keeps them). | `mcp.bifrost`; the plugin adds the credential |
