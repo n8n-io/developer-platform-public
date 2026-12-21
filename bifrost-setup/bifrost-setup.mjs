@@ -544,7 +544,8 @@ function fetchCredential() {
       const value = error ? "" : String(stdout).trim();
       if (value) cached = { value, at: Date.now(), failedAt: 0 };
       else {
-        cached = { value: "", at: 0, failedAt: Date.now() };
+        if (USE_SSO) cached.value = "";
+        cached.failedAt = Date.now();
         console.error("bifrost-auth: cannot get a Bifrost credential");
       }
       resolve(cached.value);
@@ -557,7 +558,7 @@ function credential({ fresh = false } = {}) {
   if (pending) return pending;
   const now = Date.now();
   if (!fresh && cached.value && now - cached.at < REFRESH_MS) return Promise.resolve(cached.value);
-  if (!fresh && cached.failedAt && now - cached.failedAt < RETRY_MS) return Promise.resolve("");
+  if (!fresh && cached.failedAt && now - cached.failedAt < RETRY_MS) return Promise.resolve(cached.value);
   pending = fetchCredential().finally(() => {
     pending = undefined;
   });
@@ -591,7 +592,10 @@ export default {
     await ctx.mcp.transform((draft) => {
       const servers = draft.list().filter(([, server]) => isGateway(server?.url));
       hasGateway = servers.length > 0;
-      if (!hasGateway || !cached.value) return;
+      if (!hasGateway || !cached.value) {
+        applied = "";
+        return;
+      }
       for (const [name, server] of servers)
         draft.set(name, { ...server, headers: { ...server.headers, [MCP_HEADER[0]]: MCP_HEADER[1] + cached.value } });
       applied = cached.value;
