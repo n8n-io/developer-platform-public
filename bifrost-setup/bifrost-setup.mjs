@@ -530,6 +530,7 @@ import { execFile } from "node:child_process";
 const GATEWAY = ${JSON.stringify(BASE_URL)};
 const COMMAND = ${JSON.stringify(credentialCommand())};
 const MCP_HEADER = ${JSON.stringify(header)};
+const USE_SSO = ${args.auth === "oauth"};
 const REFRESH_MS = ${HELPER_TTL_MS / 3};
 const RETRY_MS = 30000;
 const CHECK_MS = 60000;
@@ -543,20 +544,21 @@ function fetchCredential() {
       const value = error ? "" : String(stdout).trim();
       if (value) cached = { value, at: Date.now(), failedAt: 0 };
       else {
-        cached.failedAt = Date.now();
-        console.error(\`bifrost-auth: cannot get a Bifrost credential: \${error?.message ?? "empty output"}\`);
+        cached = { value: "", at: 0, failedAt: Date.now() };
+        console.error("bifrost-auth: cannot get a Bifrost credential");
       }
       resolve(cached.value);
     });
   });
 }
 
-// Runs the command without blocking OpenCode, at most once at a time, and waits after a failure.
-function credential() {
+// Only concurrent requests share a check when the caller needs a fresh credential.
+function credential({ fresh = false } = {}) {
+  if (pending) return pending;
   const now = Date.now();
-  if (cached.value && now - cached.at < REFRESH_MS) return Promise.resolve(cached.value);
-  if (cached.failedAt && now - cached.failedAt < RETRY_MS) return Promise.resolve(cached.value);
-  pending ??= fetchCredential().finally(() => {
+  if (!fresh && cached.value && now - cached.at < REFRESH_MS) return Promise.resolve(cached.value);
+  if (!fresh && cached.failedAt && now - cached.failedAt < RETRY_MS) return Promise.resolve("");
+  pending = fetchCredential().finally(() => {
     pending = undefined;
   });
   return pending;
@@ -576,8 +578,9 @@ export default {
     await credential();
     await ctx.session.hook("http.request", async (event) => {
       if (!isGateway(event.request?.url)) return;
-      const value = await credential();
-      if (!value) return;
+      // The CLI validates the SSO token but does not return its expiry time.
+      const value = await credential({ fresh: USE_SSO });
+      if (!value) throw new Error("Cannot get a Bifrost credential. Check your Bifrost sign-in.");
       const headers = new Headers(event.request.headers);
       headers.set("authorization", \`Bearer \${value}\`);
       event.request = new Request(event.request, { headers });
