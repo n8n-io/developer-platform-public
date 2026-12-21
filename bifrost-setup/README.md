@@ -89,7 +89,8 @@ No tool needs an environment variable, so the setup works the same in zsh, bash,
 ## Known limits
 
 - When Claude Code uses Bifrost, the claude.ai connectors of your organization do not load in Claude Code. To get them back, remove `apiKeyHelper` from `~/.claude/settings.json` and run `/login`.
-- The OpenCode plugin gets a new token every 5 minutes without blocking OpenCode. After a failure, it waits 30 seconds before it tries again. It reconnects the Bifrost MCP server when the token changes, or when a token becomes available after a failure. If OpenCode shows an authentication error, run `opencode service restart`.
+- For SSO, the OpenCode plugin asks the Bifrost CLI to validate the token before each model request. Concurrent requests share one check. If the check fails, the next request tries again. The plugin reconnects the Bifrost MCP server when the credential changes or becomes available.
+- If SSO errors persist, run `bifrost --context <context-id> doctor`. Use the value after `--context` in `COMMAND` in `~/.config/opencode/plugins/bifrost-auth/server.js`. The default is `n8n`.
 - The first call to an MCP tool can return a sign-in link for the n8n instance. Open the link, sign in, and try again.
 
 ## Uninstall
